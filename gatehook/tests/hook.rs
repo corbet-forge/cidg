@@ -340,3 +340,29 @@ fn the_queue_is_read_as_jq_read_it() {
     assert!(queued(&json!("text")).is_empty());
     assert!(queued(&json!([])).is_empty());
 }
+
+#[test]
+fn an_unreadable_or_invalid_gate_configuration_fails_the_push_instead_of_passing_it() {
+    for (what, text) in [
+        ("missing", None),
+        ("empty", Some("")),
+        ("invalid", Some("{\"repos\": ")),
+    ] {
+        let w = world(&[]);
+        let path = w.dir.path().join("gate-config.json");
+        match text {
+            Some(t) => std::fs::write(&path, t).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        let mut fake = Fake::new();
+        let (code, out, err) = go(&w, true, "example-org/example-app", &mut fake);
+        assert_eq!(code, 1, "{what}");
+        assert_eq!(out, "", "{what}");
+        assert!(
+            err.contains("gate configuration") && err.contains("nothing was done"),
+            "{what}: {err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{what}: {err}");
+        assert!(fake.calls.is_empty(), "{what}: no child was started");
+    }
+}

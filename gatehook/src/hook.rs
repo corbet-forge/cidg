@@ -160,28 +160,33 @@ pub fn run(
     mkdir_p(&format!("{state}/gate"), err);
     mkdir_p(&format!("{state}/paused"), err);
 
-    let config: Option<Value> = match std::fs::read_to_string(&options.config) {
+    // A configuration the hook cannot read or parse is not "not listed": the gate cannot decide, so the push fails.
+    // (The shell script went on with an empty key and answered 0.)
+    let config: Value = match std::fs::read_to_string(&options.config) {
         Ok(text) => match serde_json::from_str(&text) {
-            Ok(value) => Some(value),
+            Ok(value) => value,
             Err(e) => {
-                let _ = writeln!(err, "cidg-hook: {}: {e}", options.config);
-                None
+                let _ = writeln!(
+                    err,
+                    "cidg-hook: the gate configuration {} is invalid ({e}); nothing was done",
+                    options.config
+                );
+                return 1;
             }
         },
         Err(e) => {
-            let _ = writeln!(err, "cidg-hook: {}: {e}", options.config);
-            None
+            let _ = writeln!(
+                err,
+                "cidg-hook: the gate configuration {} cannot be read ({e}); nothing was done",
+                options.config
+            );
+            return 1;
         }
     };
-    let Some(key) = config
-        .as_ref()
-        .and_then(|c| resolve_key(c, repo, state))
-        .filter(|k| !k.is_empty())
-    else {
+    let Some(key) = resolve_key(&config, repo, state).filter(|k| !k.is_empty()) else {
         let _ = writeln!(out, "gate: {repo} is not listed, nothing to do");
         return 0;
     };
-    let config = config.unwrap_or(Value::Null);
     let Some(src) = source_of(&config, &key) else {
         let _ = writeln!(out, "gate: {key} has no source, nothing to do");
         return 0;
