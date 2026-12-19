@@ -1,0 +1,31 @@
+[package]
+name = "render"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Render the inputs of a forge bridge and of its paced write gate from the declared state of the forge"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cidg-render"
+path = "src/main.rs"
+
+[dependencies]
+pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7" }
+cliargs = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7" }
+serde_json = { version = "1", features = ["preserve_order"] }
+cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", rev = "356b25d0e8561879507e85daaeca1cdd7ef0d7f4" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

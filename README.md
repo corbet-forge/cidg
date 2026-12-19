@@ -11,5 +11,6 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 | Package | Kind | What |
 |---|---|---|
 | `gatehook` | library and binaries `cidg-hook`, `cidg-flag-probe` | `cidg-hook` is the command of the bridge's push hook: it resolves the gate key, refreshes the source mirror, enqueues, mirrors every queued repository that has none, runs one flush and prints the gate's status (`cfrg` and `git` stay child processes). `cidg-flag-probe` is the daily probe of the outside organisations: three anonymous requests per organisation classify it, state files are kept, Prometheus text metrics are written and served for a short while |
+| `render` | library and binary `cidg-render` | `gate`, `replicate`, `placement` and `all`: render the gate's `gate-config.json`, `orgs.json` and `enqueue.json` from the forge's repositories, the list of repositories the content replication covers, and the daily placement document (Nix stays a child process). Every fact of a deployment (names, paths, the outside forge's address) is read from one settings file the caller gives; `--check` writes nothing and names the stale file |
 
 CI is declared once, in `.ci/ccid.toml`; the adapters are rendered by `ccid render`.
