@@ -1,0 +1,15 @@
+# cidg
+
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
+The gate letter of the forge family `cid`: the tools around the paced write gate that carries a forge's repositories to outside forges (GitHub, GitLab, Bitbucket) and the files that gate reads.
+
+The packages of this letter are the members of one Cargo workspace, each in a directory of its own. Code shared with other letters (`pyjson`, `cliargs`) comes from the library letter `cidl` as a git dependency on a published revision; the placement tools (`apply-transfers`, `record-ids`) are in the letter `cidp`.
+
+| Package | Kind | What |
+|---|---|---|
+| `gatehook` | library and binaries `cidg-hook`, `cidg-flag-probe` | `cidg-hook` is the command of the bridge's push hook: it resolves the gate key, refreshes the source mirror, enqueues, mirrors every queued repository that has none, runs one flush and prints the gate's status (`cfrg` and `git` stay child processes). `cidg-flag-probe` is the daily probe of the outside organisations: three anonymous requests per organisation classify it, state files are kept, Prometheus text metrics are written and served for a short while |
+
+CI is declared once, in `.ci/ccid.toml`; the adapters are rendered by `ccid render`.
