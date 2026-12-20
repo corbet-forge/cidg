@@ -250,7 +250,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cliargs"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7#ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=77acec75975c4d55760ddfbc6ebe466e60ae5ee9#77acec75975c4d55760ddfbc6ebe466e60ae5ee9"
 
 [[package]]
 name = "cmake"
@@ -795,7 +795,7 @@ dependencies = [
 [[package]]
 name = "pyjson"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7#ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7"
+source = "git+https://git.corbet.ch/corbet-forge/cidl?rev=77acec75975c4d55760ddfbc6ebe466e60ae5ee9#77acec75975c4d55760ddfbc6ebe466e60ae5ee9"
 dependencies = [
  "serde_json",
 ]
