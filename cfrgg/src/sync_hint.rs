@@ -73,6 +73,7 @@ impl SyncHint {
             Some(file) => Roots::only_pem(&std::fs::read(file)?)?,
             None => Roots::System,
         };
+        // Every field that matters here is named; any later field takes cidf's default.
         Ok(Settings {
             user_agent: cfrgf::agent::user_agent(),
             timeout: EXCHANGE,
@@ -82,6 +83,7 @@ impl SyncHint {
             https_only: true,
             ambient_proxy: true,
             roots,
+            ..Settings::default()
         })
     }
 

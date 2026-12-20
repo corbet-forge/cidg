@@ -578,6 +578,7 @@ const ANSWER_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// The settings of the gate's client: HTTPS only, no redirect followed, no proxy from the environment, 10 s to connect.
 pub(crate) fn settings() -> cidf::http::Settings {
+    // Every field that matters here is named; any later field takes cidf's default.
     cidf::http::Settings {
         user_agent: cfrgf::agent::user_agent(),
         timeout: EXCHANGE,
@@ -587,6 +588,7 @@ pub(crate) fn settings() -> cidf::http::Settings {
         https_only: true,
         ambient_proxy: false,
         roots: cidf::http::Roots::System,
+        ..cidf::http::Settings::default()
     }
 }
 
