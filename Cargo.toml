@@ -9,7 +9,7 @@ license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 repository = "https://git.corbet.ch/corbet-forge/cidg.git"
 
 [workspace.dependencies]
-cfrgl = { git = "https://git.corbet.ch/corbet-forge/cfrg", branch = "main" }
+cfrgl = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
 cfrgf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
 clap = { version = "4.5", features = ["derive", "env"] }
