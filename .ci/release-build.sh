@@ -1,22 +1,17 @@
 #!/usr/bin/env bash
-# The files of a cidg release, made by the release run (`cidr release build`; the tests ran on the commit):
+# The files of a cidg release, made by the release run (`.ci/release.toml`: one program, the repository; the tests ran on the commit):
 #   cidg-hook        the push hook of a paced write gate (one repository per call)
 #   cidg-flag-probe  the daily probe of the outside organisations
-# Each file is one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld), named <program>-v<version>-x86_64-unknown-linux-musl.
+# One program `cidg`, one tag `v<version>` (the workspace's version, which every package inherits), and every binary of the
+# repository as an artifact under its own name. Each file is one static x86_64 Linux binary (musl, linked by the toolchain's own
+# rust-lld), named <binary>-v<version>-x86_64-unknown-linux-musl.
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
-: "${CIDR_RELEASE_DIR:?run by cidr release build}"
-: "${CIDR_RELEASE_VERSION:?run by cidr release build}"
-: "${CIDR_RELEASE_PROGRAM:?run by cidr release build}"
+: "${CIDR_RELEASE_DIR:?run by the release run}"
+: "${CIDR_RELEASE_VERSION:?run by the release run}"
 target=x86_64-unknown-linux-musl
-# The released programs, as program:directory:package:binary (every package of the list must say the release's version).
-# cidr hands one program per build (`CIDR_RELEASE_PROGRAM` is that program's name in .ci/release.toml); only it is built.
-all_programs=(cidg-hook:gatehook:gatehook:cidg-hook cidg-flag-probe:gatehook:gatehook:cidg-flag-probe)
-programs=()
-for program in "${all_programs[@]}"; do
-  [ "${program%%:*}" = "$CIDR_RELEASE_PROGRAM" ] && programs+=("$program")
-done
-[ "${#programs[@]}" -eq 1 ] || { echo "CIDR_RELEASE_PROGRAM=$CIDR_RELEASE_PROGRAM names no released program" >&2; exit 1; }
+# The released binaries, as package:binary. One program builds both binaries in one cargo call.
+programs=(gatehook:cidg-hook gatehook:cidg-flag-probe)
 root=$(git rev-parse --show-toplevel)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -54,18 +49,16 @@ if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
 fi
 export CC_x86_64_unknown_linux_musl
 
-for program in "${programs[@]}"; do
-  rest=${program#*:}; dir=${rest%%:*}
-  grep -q "^version = \"$CIDR_RELEASE_VERSION\"$" "$work/$dir/Cargo.toml" \
-    || { echo "$dir/Cargo.toml does not say version $CIDR_RELEASE_VERSION" >&2; exit 1; }
-done
 # The toolchain is part of what the checksum means: say which one made these files.
 rustc -vV >&2
 "$CC_x86_64_unknown_linux_musl" --version | head -n 1 >&2
 cd "$work"
-packages=()
-for program in "${programs[@]}"; do rest=${program#*:}; rest=${rest#*:}; packages+=(-p "${rest%%:*}"); done
-cargo build --locked --release --target "$target" "${packages[@]}"
+# The package must say the release's version (cargo metadata follows workspace inheritance).
+version=$(cargo pkgid --locked -p gatehook); version=${version##*[@#]}
+[ "$version" = "$CIDR_RELEASE_VERSION" ] || { echo "gatehook is version '$version', not $CIDR_RELEASE_VERSION" >&2; exit 1; }
+bins=()
+for program in "${programs[@]}"; do bins+=(--bin "${program##*:}"); done
+cargo build --locked --release --target "$target" -p gatehook "${bins[@]}"
 for program in "${programs[@]}"; do
   bin=${program##*:}
   out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
