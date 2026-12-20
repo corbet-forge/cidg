@@ -1,6 +1,7 @@
 [package]
 name = "render"
 version = "0.1.0"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 edition = "2021"
 publish = false
 description = "Render the inputs of a forge bridge and of its paced write gate from the declared state of the forge"

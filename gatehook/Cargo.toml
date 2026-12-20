@@ -1,6 +1,7 @@
 [package]
 name = "gatehook"
 version = "0.1.0"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 edition = "2021"
 publish = false
 description = "The push hook and the daily organisation flag probe of a paced write gate to outside git forges"
