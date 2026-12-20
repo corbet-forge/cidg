@@ -707,7 +707,7 @@ pub struct Ledger {
 /// The exclusive lock of the gate's state directory. EVERY command that decides on the ledger, the queue or both (flush, create,
 /// dispatch, enqueue) holds it from before it loads them until it is done, so two processes (the receiver's hook and a hand
 /// call, or two hooks) can never decide on the same stale snapshot and both stay "within" a budget that together they exceed
-/// (2026-11-16: 66 pushes against a day budget of 60 and 18 against an hourly 12). A second caller waits for the first.
+/// (once: 66 pushes against a day budget of 60 and 18 against an hourly 12). A second caller waits for the first.
 #[derive(Debug)]
 pub struct StateLock {
     _file: fs::File,

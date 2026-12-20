@@ -1403,7 +1403,7 @@ fn flush(
         );
         let fingerprint = plan.fingerprint(&local, &destination);
         // R3: a copy that a push without force cannot bring to the primary's state has diverged. It is held and reported, and no
-        // push slot is spent on it (the 2026-11-13 ccvl copy burned 37 slots on a push that could only fail). Reading the
+        // push slot is spent on it (a ccvl copy once burned 37 slots on a push that could only fail). Reading the
         // destination is free, so the hold clears itself the flush after the cause is gone.
         if let Some((hold, names)) = plan.hold(config.max_prune) {
             let record = Divergence::new(diverged.get(&name), now(), hold, names, fingerprint)
@@ -1500,7 +1500,7 @@ fn flush(
         // was made can neither slip in nor (a deletion refspec beats a glob for the same ref) be deleted by accident. The copy-only
         // branches go in the same push as deletions (R3), each under a lease on the object the plan saw. Tags, `refs/pull/*` and the
         // relay's namespace are never named.
-        //  --atomic     every ref or none: a rejected ref can no longer leave the copy half updated (the 2026-11-13 ccvl push
+        //  --atomic     every ref or none: a rejected ref can no longer leave the copy half updated (a ccvl push once
         //               landed a tag and three branches while `main` failed)
         //  --no-verify  no pre-push hook of the source: the one `git lfs install` writes would upload LFS payloads (R4)
         //  --porcelain  the destination's refusals are listed per ref on stdout; `rejected` reads them
@@ -1585,8 +1585,8 @@ fn flush(
             Ok(())
         };
         if initial {
-            // Let the run index catch up before the verdict: a run created by the push appears a few seconds late (the cmeet incident of
-            // 2026-11-08 03:45Z: one run started because the disable had not propagated; this check now waits and the push itself only
+            // Let the run index catch up before the verdict: a run created by the push appears a few seconds late (a cmeet incident:
+            // one run started because the disable had not propagated; this check now waits and the push itself only
             // happens a flush after the verified disable). Dependabot's own version-update jobs are tolerated only when they close
             // without opening a pull request; any other run, and any bot pull request, pauses the organisation.
             let mut scan = InitialScan::default();
