@@ -18,8 +18,8 @@ name = "cidg-flag-probe"
 path = "src/bin/probe.rs"
 
 [dependencies]
-pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7" }
-cliargs = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "ea7ff07a1163db11af149bcdfb8ec0a4df48e9d7" }
+pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "77acec75975c4d55760ddfbc6ebe466e60ae5ee9" }
+cliargs = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "77acec75975c4d55760ddfbc6ebe466e60ae5ee9" }
 serde_json = { version = "1", features = ["preserve_order"] }
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
 
