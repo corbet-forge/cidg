@@ -20,4 +20,6 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 |---|---|---|
 | `cidg-hook`: the gate configuration cannot be read or is not valid JSON | `jq` failed, the key came out empty and every push was answered "not listed", exit 0 (a broken gate passed silently) | one line on stderr naming the file, exit 1, nothing is done |
 
+Both `gatehook` binaries, `cidg-hook` and `cidg-flag-probe`, are released as static Linux x86_64 binaries in a forge release of this repository.
+
 CI is declared once, in `.ci/ccid.toml`; the adapters are rendered by `ccid render`.
