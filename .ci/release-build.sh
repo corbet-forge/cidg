@@ -2,6 +2,7 @@
 # The files of a cidg release, made by the release run (`.ci/release.toml`: one program, the repository; the tests ran on the commit):
 #   cidg-hook        the push hook of a paced write gate (one repository per call)
 #   cidg-flag-probe  the daily probe of the outside organisations
+#   cidg-render      render the inputs of a forge bridge and of its paced write gate
 # One program `cidg`, one tag `v<version>` (the workspace's version, which every package inherits), and every binary of the
 # repository as an artifact under its own name. Each file is one static x86_64 Linux binary (musl, linked by the toolchain's own
 # rust-lld), named <binary>-v<version>-x86_64-unknown-linux-musl.
@@ -10,8 +11,8 @@ set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by the release run}"
 : "${CIDR_RELEASE_VERSION:?run by the release run}"
 target=x86_64-unknown-linux-musl
-# The released binaries, as package:binary. One program builds both binaries in one cargo call.
-programs=(gatehook:cidg-hook gatehook:cidg-flag-probe)
+# The released binaries, as package:binary. One program builds all binaries in one cargo call.
+programs=(gatehook:cidg-hook gatehook:cidg-flag-probe render:cidg-render)
 root=$(git rev-parse --show-toplevel)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -53,12 +54,19 @@ export CC_x86_64_unknown_linux_musl
 rustc -vV >&2
 "$CC_x86_64_unknown_linux_musl" --version | head -n 1 >&2
 cd "$work"
-# The package must say the release's version (cargo metadata follows workspace inheritance).
-version=$(cargo pkgid --locked -p gatehook); version=${version##*[@#]}
-[ "$version" = "$CIDR_RELEASE_VERSION" ] || { echo "gatehook is version '$version', not $CIDR_RELEASE_VERSION" >&2; exit 1; }
+# Every distinct package must say the release's version (cargo metadata follows workspace inheritance).
+pkgs=()
+for program in "${programs[@]}"; do
+  pkg=${program%%:*}
+  version=$(cargo pkgid --locked -p "$pkg"); version=${version##*[@#]}
+  [ "$version" = "$CIDR_RELEASE_VERSION" ] || { echo "$pkg is version '$version', not $CIDR_RELEASE_VERSION" >&2; exit 1; }
+  case " ${pkgs[*]} " in *" $pkg "*) ;; *) pkgs+=("$pkg") ;; esac
+done
 bins=()
+pkg_args=()
+for pkg in "${pkgs[@]}"; do pkg_args+=(-p "$pkg"); done
 for program in "${programs[@]}"; do bins+=(--bin "${program##*:}"); done
-cargo build --locked --release --target "$target" -p gatehook "${bins[@]}"
+cargo build --locked --release --target "$target" "${pkg_args[@]}" "${bins[@]}"
 for program in "${programs[@]}"; do
   bin=${program##*:}
   out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
