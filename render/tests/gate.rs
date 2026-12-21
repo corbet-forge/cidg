@@ -177,6 +177,65 @@ fn test_a_skipped_repository_leaves_the_set_also_under_its_old_github_key() {
 }
 
 #[test]
+fn test_a_catalog_held_repository_leaves_the_set_also_under_its_old_github_key() {
+    let mut f = Fixture::new();
+    f.declaration = decl(&["o"]);
+    f.catalog["held"] = json!({"O/Vault": "held as diverged"});
+    f.template =
+        json!({"repos": {"o/vault-old": entry("/state/src/o/vault-old.git", "v")}, "budgets": {}});
+    let forge = FakeForge::new()
+        .search(&[repo("o/vault", true, "v"), repo("o/notes", true, "n")])
+        .renamed("o/vault-old", "o/vault");
+    let rendered = f.render(&forge).unwrap();
+    assert_eq!(rendered.repos, ["o/notes"]);
+    assert_eq!(rendered.skipped.get("held_catalog"), Some(&1));
+}
+
+#[test]
+fn held_catalog_sits_between_skip_repositories_and_contributed() {
+    // A repository in both `skip_repositories` and `catalog.held` counts as `skip_repositories`.
+    let mut f = Fixture::new();
+    f.declaration = decl(&["o"]);
+    f.catalog["skip_repositories"] = json!({"o/a": "never copied"});
+    f.catalog["held"] = json!({"o/a": "held as diverged"});
+    let forge = FakeForge::new().search(&[repo("o/a", true, ""), repo("o/kept", true, "k")]);
+    let rendered = f.render(&forge).unwrap();
+    assert_eq!(rendered.repos, ["o/kept"]);
+    assert_eq!(rendered.skipped.get("skip_repositories"), Some(&1));
+    assert_eq!(rendered.skipped.get("held_catalog"), None);
+
+    // A repository in both `catalog.held` and `contributed` (or a placement hold) counts as
+    // `held_catalog`.
+    let mut f = Fixture::new();
+    f.declaration = decl(&["o"]);
+    f.catalog["held"] = json!({"o/b": "held as diverged", "O/C": "held as diverged"});
+    f.placement = json!({
+        "contributed": [{"forks": ["https://forge.example.test/o/b.git"]}],
+        "derive": {"exclude": []},
+        "repositories": [row("o/c", Some("placement hold"), vec![])],
+    });
+    let forge = FakeForge::new().search(&[
+        repo("o/b", true, ""),
+        repo("o/c", true, ""),
+        repo("o/kept", true, "k"),
+    ]);
+    let rendered = f.render(&forge).unwrap();
+    assert_eq!(rendered.repos, ["o/kept"]);
+    assert_eq!(rendered.skipped.get("held_catalog"), Some(&2));
+
+    // A `catalog.keep` key excluded by `catalog.held` refuses the render.
+    let mut f = Fixture::new();
+    f.declaration = decl(&["o"]);
+    f.catalog["held"] = json!({"o/d": "held as diverged"});
+    f.catalog["keep"] = json!({"o/d": ["refs/heads/x"]});
+    let forge = FakeForge::new().search(&[repo("o/d", true, ""), repo("o/kept", true, "k")]);
+    assert!(f
+        .render(&forge)
+        .unwrap_err()
+        .contains("not a rendered repository"));
+}
+
+#[test]
 fn test_two_entries_writing_the_same_github_name_are_refused() {
     let mut f = Fixture::new();
     f.declaration = decl(&["o"]);

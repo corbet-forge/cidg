@@ -23,7 +23,7 @@ pub struct Inputs<'a> {
     /// The forge's address in this run (a repository whose fork URL starts with it is on this forge).
     pub forge_url: &'a str,
     /// The catalog: budgets, organisations and their expected state, `ramp`, `skip_owners`, `skip_repositories`,
-    /// `renames` (the due batches), `keep`, `diverged`, `own_identities`, `hold_tags`.
+    /// `held`, `renames` (the due batches), `keep`, `diverged`, `own_identities`, `hold_tags`.
     pub catalog: &'a Value,
     /// The forge declaration (organizations, personal_namespaces, repositories).
     pub declaration: &'a Value,
@@ -266,6 +266,7 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     let skip_repositories = lower_set(get(catalog, "skip_repositories"));
+    let held_catalog = lower_set(get(catalog, "held"));
     let held = held_repositories(placement)?;
     let template_repos = get(inputs.template, "repos").and_then(Value::as_object);
 
@@ -330,6 +331,8 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
             Some("skip_owners")
         } else if skip_repositories.contains(&lower) {
             Some("skip_repositories")
+        } else if held_catalog.contains(&lower) {
+            Some("held_catalog")
         } else if contributed.contains(&lower) {
             Some("contributed")
         } else if held.contains_key(&lower) {
