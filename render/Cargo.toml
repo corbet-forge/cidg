@@ -15,8 +15,8 @@ name = "cidg-render"
 path = "src/main.rs"
 
 [dependencies]
-pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "1f1f0a010a6be16b4186b06de63531fa5259538d" }
-cliargs = { git = "https://git.corbet.ch/corbet-forge/cidl", rev = "1f1f0a010a6be16b4186b06de63531fa5259538d" }
+pyjson = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
+cliargs = { git = "https://git.corbet.ch/corbet-forge/cidl", branch = "main" }
 serde_json = { version = "1", features = ["preserve_order"] }
 cidf = { git = "https://git.corbet.ch/corbet-forge/cidf", branch = "main" }
 
