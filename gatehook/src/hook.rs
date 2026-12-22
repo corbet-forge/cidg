@@ -5,12 +5,6 @@
 //! ONE `cfrg gate flush` (writing only when `GATE_EXECUTE` is `1`, with `--create --execute`), and `cfrg gate status`.
 //! The exit code is the one of `cfrg gate status`; 1 for an empty repository argument, a failed source refresh or a
 //! failed enqueue; 0 when the repository is not listed or has no source. No limit and no retry is added here.
-//!
-//! A public repository (no `"private": true`) is refreshed through the exchange check ([`crate::check`]): a finding, or a
-//! check that cannot run, ends the call with 1 before the enqueue, and is written down ([`crate::refused`]). Before the
-//! flush, every public mirror that never passed the check is removed.
-use crate::check::{discard_unchecked, is_public, lock, unmark, Mirror, Stop};
-use crate::refused;
 use crate::sh::{cat_substitution, dirname, jq_raw, jq_truthy, strip_prefix, strip_suffix};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -36,8 +30,6 @@ pub struct Options {
     pub sync_key_file: Option<PathBuf>,
     /// The certificate authority file `git` trusts for the source forge.
     pub ca_file: Option<PathBuf>,
-    /// The deployment's private patterns, handed to `cidx check --patterns`; without them no public mirror is refreshed.
-    pub patterns: Option<PathBuf>,
     /// `GATE_EXECUTE` is `1`: the flush writes.
     pub execute: bool,
 }
@@ -54,8 +46,6 @@ pub struct Call {
 /// Runs a [`Call`] with the standard streams inherited and returns the exit code a shell would see.
 pub trait Exec {
     fn run(&mut self, call: &Call) -> i32;
-    /// Runs a [`Call`], returns its exit code and standard output, and discards its error output.
-    fn capture(&mut self, call: &Call) -> (i32, Vec<u8>);
 }
 
 /// `cfrg gate --config` ... for one subcommand.
@@ -229,73 +219,33 @@ pub fn run(
         }
     };
 
-    let refreshed = if is_public(&config, &src) {
-        Mirror {
-            source: &src,
-            url: &url,
-            auth: &auth,
-            env: &env,
-            patterns: options.patterns.as_deref(),
-        }
-        .refresh(exec)
+    let refresh = if Path::new(&src).is_dir() {
+        git([
+            "-C",
+            src.as_str(),
+            "fetch",
+            "-q",
+            "--prune",
+            "--tags",
+            "origin",
+            "+refs/heads/*:refs/heads/*",
+            "+refs/tags/*:refs/tags/*",
+        ]
+        .map(String::from)
+        .to_vec())
     } else {
-        let refresh = if Path::new(&src).is_dir() {
-            git([
-                "-C",
-                src.as_str(),
-                "fetch",
-                "-q",
-                "--prune",
-                "--tags",
-                "origin",
-                "+refs/heads/*:refs/heads/*",
-                "+refs/tags/*:refs/tags/*",
-            ]
+        git(["clone", "-q", "--mirror", url.as_str(), src.as_str()]
             .map(String::from)
             .to_vec())
-        } else {
-            git(["clone", "-q", "--mirror", url.as_str(), src.as_str()]
-                .map(String::from)
-                .to_vec())
-        };
-        match lock(&src).and_then(|held| unmark(&src).map(|()| held)) {
-            Ok(_held) => match exec.run(&refresh) {
-                0 => Ok(()),
-                _ => Err(Stop::Source),
-            },
-            Err(e) => {
-                let _ = writeln!(err, "cidg-hook: {src}: {e}");
-                Err(Stop::Source)
-            }
-        }
     };
-    match refreshed {
-        Ok(()) => refused::note(state, &config, &key, None, err),
-        Err(Stop::Source) => {
-            let _ = writeln!(out, "gate: source refresh failed for {repo}");
-            return 1;
-        }
-        Err(Stop::Check(why)) => {
-            let _ = writeln!(out, "gate: {repo} is public and not enqueued: {why}");
-            refused::note(state, &config, &key, Some(&why), err);
-            return 1;
-        }
+    if exec.run(&refresh) != 0 {
+        let _ = writeln!(out, "gate: source refresh failed for {repo}");
+        return 1;
     }
     if exec.run(&gate(options, &["enqueue", &key], &env)) != 0 {
         return 1;
     }
 
-    // A flush pushes whatever a queued repository's mirror holds, so no unchecked public mirror may be left for it.
-    let stuck = discard_unchecked(&config, state);
-    if !stuck.is_empty() {
-        for failed in stuck {
-            let _ = writeln!(
-                err,
-                "cidg-hook: an unchecked mirror cannot be removed: {failed}"
-            );
-        }
-        return 1;
-    }
     // Every queued repository needs its source to flush. One that has none yet is cloned once here; after that its own
     // push events keep it fresh. Only missing mirrors are cloned, so a steady-state call does no extra work.
     let queue = std::fs::read_to_string(format!("{state}/gate/queue.json"))
@@ -310,36 +260,17 @@ pub fn run(
         }
         let queued_forge = strip_suffix(strip_prefix(&queued_src, &prefix), ".git").to_owned();
         mkdir_p(&dirname(&queued_src), err);
-        let queued_url = format!("{}/{queued_forge}.git", options.forge_url);
-        let cloned = if is_public(&config, &queued_src) {
-            Mirror {
-                source: &queued_src,
-                url: &queued_url,
-                auth: &auth,
-                env: &env,
-                patterns: options.patterns.as_deref(),
-            }
-            .refresh(exec)
-        } else {
-            let clone = git(
-                ["clone", "-q", "--mirror", &queued_url, queued_src.as_str()]
-                    .map(String::from)
-                    .to_vec(),
-            );
-            match exec.run(&clone) {
-                0 => Ok(()),
-                _ => Err(Stop::Source),
-            }
-        };
-        match cloned {
-            Ok(()) => refused::note(state, &config, &name, None, err),
-            Err(Stop::Source) => {
-                let _ = writeln!(out, "gate: source clone failed for {name}");
-            }
-            Err(Stop::Check(why)) => {
-                let _ = writeln!(out, "gate: {name} is public and not mirrored: {why}");
-                refused::note(state, &config, &name, Some(&why), err);
-            }
+        let clone = git([
+            "clone",
+            "-q",
+            "--mirror",
+            &format!("{}/{queued_forge}.git", options.forge_url),
+            queued_src.as_str(),
+        ]
+        .map(String::from)
+        .to_vec());
+        if exec.run(&clone) != 0 {
+            let _ = writeln!(out, "gate: source clone failed for {name}");
         }
     }
 

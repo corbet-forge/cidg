@@ -1,5 +1,5 @@
 //! cfrgg: the GitHub write gate of cfrg: the decisions that keep a burst of pushes from ever reaching GitHub
-//! (`gate`), the sync hint the gate publishes (`sync_hint`) and the `cfrg gate` command group (`cli`).
+//! (`gate`), the exchange check in front of every public push (`publish`), the sync hint the gate publishes (`sync_hint`) and the `cfrg gate` command group (`cli`).
 
 #![forbid(unsafe_code)]
 
@@ -12,4 +12,5 @@ macro_rules! say {
 
 pub mod cli;
 pub mod gate;
+pub mod publish;
 pub mod sync_hint;

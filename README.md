@@ -6,35 +6,47 @@
 
 The gate letter of the forge family `cid`: the tools around the paced write gate that carries a forge's repositories to outside forges (GitHub, GitLab, Bitbucket) and the files that gate reads.
 
-The packages of this letter are the members of one Cargo workspace, each in a directory of its own. Code shared with other letters (`pyjson`, `cliargs`) comes from the library letter `cidl` as a git dependency on its main branch; the placement tools (`apply-transfers`, `record-ids`) are in the letter `cidp`.
+The packages of this letter are the members of one Cargo workspace, each in a directory of its own. Code shared with other letters (`pyjson`, `cliargs`) comes from the library letter `cidl` as a git dependency on a published revision; the placement tools (`apply-transfers`, `record-ids`) are in the letter `cidp`.
 
 | Package | Kind | What |
 |---|---|---|
-| `gatehook` | library and binaries `cidg-hook`, `cidg-flag-probe` | `cidg-hook` is the command of the bridge's push hook: it resolves the gate key, refreshes the source mirror, enqueues, mirrors every queued repository that has none, runs one flush and prints the gate's status (`cfrg`, `git` and `cidx` stay child processes; a public repository goes through the [exchange check](#the-exchange-check) first). `cidg-flag-probe` is the daily probe of the outside organisations: three anonymous requests per organisation classify it, state files are kept, Prometheus text metrics are written and served for a short while |
+| `gatehook` | library and binaries `cidg-hook`, `cidg-flag-probe` | `cidg-hook` is the command of the bridge's push hook: it resolves the gate key, refreshes the source mirror, enqueues, mirrors every queued repository that has none, runs one flush and prints the gate's status (`cfrg` and `git` stay child processes). `cidg-flag-probe` is the daily probe of the outside organisations: three anonymous requests per organisation classify it, state files are kept, Prometheus text metrics are written and served for a short while |
 | `render` | library and binary `cidg-render` | `gate`, `replicate`, `placement` and `all`: render the gate's `gate-config.json`, `orgs.json` and `enqueue.json` from the forge's repositories, the list of repositories the content replication covers, and the daily placement document (Nix stays a child process). Every fact of a deployment (names, paths, the outside forge's address) is read from one settings file the caller gives; `--check` writes nothing and names the stale file |
-| `cfrgg` | library | the GitHub write gate of cfrg: budgets, the ledger, the queue order and the verdict for one mutation. Moved here from the cfrg repository |
+| `cfrgg` | library | the GitHub write gate of cfrg: budgets, the ledger, the queue order, the verdict for one mutation and the [exchange check](#the-exchange-check) in front of every public push. Moved here from the cfrg repository |
 
 ## The exchange check
 
-A repository whose entry in the gate configuration does not say `"private": true` is public. Before `cidg-hook` enqueues one, the new state has to pass `cidx check --history <mirror> --rev <commit> --patterns FILE --require-patterns --format json` (the program `cidx` of the letter `cidx`, found on `PATH`; `FILE` is `cidg-hook --patterns`), once for every commit of `git merge-base --independent` over the branch and tag tips, so that the history behind every branch and tag a flush would push is walked. What `cidx check --history` does not read today is listed below.
+A destination whose entry in the gate configuration does not say `"private": true` is public. `cfrg gate flush` creates or pushes it only after `cidx check` (the program of the letter `cidx`) has passed exactly what the push publishes: the flush takes the branches and tags of the source once, hands their names and object ids to
 
-| Case | What happens |
+`cidx check --history <source> --rev <main> --refs <file> --pattern-list <list> --require-patterns --format json`
+
+and pushes those same ids. A ref that moves meanwhile goes out with a later flush, after its own check. So it does not matter when a repository turned public, what an earlier call queued or how two calls overlap. The whole history behind every branch and tag is read each time.
+
+| Outcome | What happens |
 |---|---|
-| nothing found | the mirror takes the new branches and tags; enqueue, flush and status as before |
-| a finding | exit 1, no enqueue, no flush; one line names the part and kind of the findings, never a value or a path |
-| the check cannot run (no `--patterns`, no `cidx`, a configuration error, a report that does not fit, a ref that names no commit) | exit 1, no enqueue, no flush |
+| nothing found | the push goes on |
+| private values or secrets found | nothing is created or pushed; the repository is held (`check-refused` in `diverged.json`, shown by `cfrg gate status`) and not read again until one of its refs, the pattern list or the licence setting changes |
+| only licence findings | the push goes on and the findings are reported; with `--licence-stops` they hold it like the others |
+| the check cannot run (no pattern list, no `cidx`, a configuration error, a report that does not fit, no answer within 15 minutes, a repository that declares `"lfs": "payload"`, whose payloads nothing reads) | nothing is created or pushed; the next flush tries again |
+| accept entries that match nothing | reported, never a reason to hold |
 
-A refusal is kept in `<state>/gate/refused.json` (gate key, time, the same line without values) until the repository passes; `cidg-flag-probe` exports the number of entries as `github_flag_probe_gate_refused_repositories`. The alert on it belongs to the deployment.
+A judged finding is accepted by an entry in the repository's `.leak-allow` (see `cidx`); an entry that was added is a new commit, so the repository is read again. A newer `cidx` alone does not lift a hold.
 
-The new refs wait under `refs/cidg/incoming/` (a new mirror is cloned beside its place) until they have passed, so a refused state reaches no branch or tag of the mirror: a repository that an earlier call queued can still be flushed, with the last state that passed. A mirror that passed carries the file `cidg-checked`, which a refresh of a private repository removes; before the flush every public mirror without it (filled while the repository was private, or by an earlier version) is removed, and a queued repository without a mirror is checked before it is cloned. A lock file beside each mirror (`<mirror>.lock`) is held from the fetch until the refs have moved.
+Every outcome with a finding, and every check that cannot run, is one event (`cevt`, the event envelope of the letter `chqe`): kind `gate.publish_check`, source `cfrg`, subject the repository, data `repository`, `stopped`, and either the number of findings per part (`private`, `secrets`, `licence`, `stale_allow`) or `error`. No path, ref name or value is in it. A dry run reads and reports but writes no event and holds nothing. Who is alerted belongs to the deployment.
 
-Gaps of `cidx check --history` as it is, each of which lets a value through: content that only a merge commit brings in; the rest of a commit's diff after a `\x01` byte; the path of a pure rename or of an empty file; annotated tag messages; ref names; the names and addresses of authors and committers; LFS payloads.
+| Option of `cfrg gate` | Variable | Meaning |
+|---|---|---|
+| `--pattern-list FILE` | `CFRG_PATTERN_LIST` | the private values, one expression per line; without it nothing public goes out |
+| `--check-program PROGRAM` | `CFRG_CHECK_PROGRAM` | the `cidx` program (default: `cidx` on `PATH`) |
+| `--licence-stops` | `CFRG_LICENCE_STOPS` | licence findings hold a push |
+| `--events-file FILE` | `CFRG_EVENTS_FILE` | the events file (default: `events.jsonl` in the state directory) |
+
+The check covers content, not the description a new destination gets from the gate configuration.
 
 ## Deliberate differences from the former scripts
 
 | What | Former script | Now |
 |---|---|---|
-| `cidg-hook`: a public repository | enqueued as it was | only after the exchange check passed |
 | `cidg-hook`: the gate configuration cannot be read or is not valid JSON | `jq` failed, the key came out empty and every push was answered "not listed", exit 0 (a broken gate passed silently) | one line on stderr naming the file, exit 1, nothing is done |
 
 One program, `cidg` (tag `v<version>`, the workspace's version), releases all three binaries, `cidg-hook`, `cidg-flag-probe` and `cidg-render`, as static Linux x86_64 artifacts under their own names in a forge release of this repository.

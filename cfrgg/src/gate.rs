@@ -833,6 +833,9 @@ pub enum Hold {
     ForeignCopyOnly,
     /// The destination refused this exact push (a `[rejected]` status line); it is not repeated until a ref it names changes.
     PushRejected,
+    /// The exchange check refused what the push would publish on a public destination (`crate::publish`); it is not read
+    /// again until a ref, the pattern list or the licence setting changes.
+    CheckRefused,
 }
 
 impl Hold {
@@ -843,6 +846,7 @@ impl Hold {
             Self::PruneLimit => "more copy-only branches and tags than max_prune",
             Self::ForeignCopyOnly => "a copy-only ref holds commits by someone else",
             Self::PushRejected => "the destination rejected the push",
+            Self::CheckRefused => "the exchange check refused it",
         }
     }
 }

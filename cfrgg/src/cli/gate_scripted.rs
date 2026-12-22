@@ -837,8 +837,9 @@ fn a_relay_head_on_the_copy_survives_the_flush_and_each_arriving_tag_is_hinted()
     )
     .unwrap();
     let origin = format!("file://{}", root.join("dest").display());
+    let check = Checked::new(root);
     let flush = |args: &[&str]| -> Value {
-        let out = gate_at(root, true, Some(&origin), args);
+        let out = gate_at(root, true, Some(&origin), &check.with(args));
         assert!(out.success(), "{}", out.stderr());
         out.json()
     };
@@ -903,4 +904,333 @@ fn a_relay_head_on_the_copy_survives_the_flush_and_each_arriving_tag_is_hinted()
     let again = flush(&["flush", "--execute"]);
     assert_eq!(again["flush"][0]["verdict"], "in sync, dequeued", "{again}");
     assert_eq!(bridge.log().len(), 1, "no second hint");
+}
+
+/// A stand-in for `cidx check` over the refs it is handed. A commit message with the word of the pattern list is a private
+/// finding, one with `NOLICENCE` a licence finding. A file `move` beside it names an object that `main` moves to while it
+/// reads, as a fetch of another call would.
+const CHECK: &str = r#"#!/bin/sh
+repo=$3 refs=$7 list=$9 dir=${0%/*}
+ids=$(cut -d' ' -f1 "$refs")
+echo $ids >> "$dir/read"
+said=$(git -C "$repo" log --format=%B $ids)
+found=
+if echo "$said" | grep -q -f "$list"; then found='{"part":"private","kind":"private-identifier"}'; fi
+if echo "$said" | grep -q NOLICENCE; then found="$found${found:+,}"'{"part":"licence","kind":"missing-licence"}'; fi
+if [ -f "$dir/move" ]; then git -C "$repo" update-ref refs/heads/main "$(cat "$dir/move")"; fi
+echo "{\"findings\":[$found]}"
+[ -z "$found" ]
+"#;
+
+/// The private word of these tests.
+const WORD: &str = "zyxmachine";
+
+/// The stand-in check and its pattern list beside a test's gate.
+struct Checked {
+    dir: PathBuf,
+}
+
+impl Checked {
+    fn new(root: &Path) -> Self {
+        let dir = root.join("check");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("list"), format!("{WORD}\n")).unwrap();
+        fs::write(dir.join("source"), CHECK).unwrap();
+        // copied by another process, so that no thread of this one still holds the program open for writing
+        let done = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .arg(dir.join("source"))
+            .arg(dir.join("cidx"))
+            .status()
+            .unwrap();
+        assert!(done.success());
+        Self { dir }
+    }
+
+    /// `args` behind the options that name the check.
+    fn with<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
+        let path = |name: &str| -> &'a str {
+            Box::leak(self.dir.join(name).display().to_string().into_boxed_str())
+        };
+        let mut all = Vec::new();
+        for (option, file) in [("--check-program", "cidx"), ("--pattern-list", "list")] {
+            if !args.contains(&option) {
+                all.extend([option, path(file)]);
+            }
+        }
+        all.extend(args);
+        all
+    }
+
+    /// One line per run of the check: the ids it was handed.
+    fn runs(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("read"))
+            .map_or(vec![], |t| t.lines().map(String::from).collect())
+    }
+}
+
+/// A work tree, the gate's source of `o/r` and its destination on disk.
+struct Mirrored {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    check: Checked,
+}
+
+impl Mirrored {
+    fn new(private: bool) -> Self {
+        token();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir_all(root.join("dest/o")).unwrap();
+        git(&root, &["init", "-q", "--bare", "-b", "main", "src.git"]);
+        git(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", "dest/o/r.git"],
+        );
+        git(&root, &["init", "-q", "-b", "main", "work"]);
+        let check = Checked::new(&root);
+        let world = Self {
+            _dir: dir,
+            root,
+            check,
+        };
+        world.configure(private, "pointers");
+        world
+    }
+
+    fn configure(&self, private: bool, lfs: &str) {
+        fs::write(
+            self.root.join("cfg.json"),
+            json!({
+                "repos": {"o/r": {"lane": "bulk", "source": self.root.join("src.git"), "private": private, "lfs": lfs}},
+                "budgets": {"repo_min_gap_secs": 0},
+                "state_dir": self.root.join("state"),
+                "paused_dir": self.root.join("paused"),
+                "kill_switch": self.root.join("kill"),
+                "quiet_fill": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A commit on the source's main; returns its id.
+    fn commit(&self, message: &str) -> String {
+        let work = self.root.join("work");
+        git(&work, &["commit", "-q", "--allow-empty", "-m", message]);
+        git(&work, &["push", "-q", "../src.git", "HEAD:refs/heads/main"]);
+        git(&work, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    fn pushed(&self) -> String {
+        git(
+            &self.root,
+            &[
+                "-C",
+                "dest/o/r.git",
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads/main",
+            ],
+        )
+        .trim()
+        .to_string()
+    }
+
+    /// Enqueues `o/r` and flushes with `extra`; the row of the report.
+    fn flush(&self, extra: &[&str]) -> Value {
+        let origin = format!("file://{}", self.root.join("dest").display());
+        let at = |args: &[&str]| -> Value {
+            let out = gate_at(&self.root, true, Some(&origin), args);
+            assert!(out.success(), "{}", out.stderr());
+            out.json()
+        };
+        at(&["enqueue", "o/r"]);
+        at(&self.check.with(extra))["flush"][0].clone()
+    }
+
+    /// The events so far, as (stopped, data).
+    fn events(&self) -> Vec<Value> {
+        let text = fs::read_to_string(self.root.join("state/events.jsonl")).unwrap_or_default();
+        assert!(!text.contains(WORD), "{text}");
+        text.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .inspect(|event| assert_eq!(event["type"], "gate.publish_check"))
+            .map(|event| event["data"].clone())
+            .collect()
+    }
+}
+
+const EXECUTE: &[&str] = &["flush", "--execute"];
+
+#[test]
+fn a_public_push_with_a_private_value_is_refused_recorded_and_not_read_again() {
+    let world = Mirrored::new(false);
+    world.commit(&format!("set up {WORD}"));
+    let row = world.flush(EXECUTE);
+    assert_eq!(
+        row["verdict"], "held: the exchange check refused it",
+        "{row}"
+    );
+    assert_eq!(row["check"]["private"], 1, "{row}");
+    assert!(!row.to_string().contains(WORD), "{row}");
+    assert_eq!(world.pushed(), "");
+    let event = json!({"repository": "o/r", "stopped": true, "private": 1, "secrets": 0, "licence": 0, "stale_allow": 0});
+    assert_eq!(world.events(), std::slice::from_ref(&event));
+
+    let again = world.flush(EXECUTE);
+    assert_eq!(again["diverged"]["hold"], "check-refused", "{again}");
+    assert_eq!(
+        world.check.runs().len(),
+        1,
+        "the same refs are not read twice"
+    );
+    assert_eq!(world.events(), [event]);
+
+    // a new commit is read again, and the value is still in the history
+    world.commit("another");
+    let row = world.flush(EXECUTE);
+    assert_eq!(
+        row["verdict"], "held: the exchange check refused it",
+        "{row}"
+    );
+    assert_eq!((world.check.runs().len(), world.events().len()), (2, 2));
+}
+
+#[test]
+fn a_repository_that_turns_public_is_read_whole_before_its_next_push() {
+    let world = Mirrored::new(true);
+    let first = world.commit(&format!("set up {WORD}"));
+    assert_eq!(world.flush(EXECUTE)["verdict"], "pushed");
+    assert!(
+        world.check.runs().is_empty(),
+        "a private destination is not checked"
+    );
+
+    world.configure(false, "pointers");
+    let second = world.commit("harmless");
+    let row = world.flush(EXECUTE);
+    assert_eq!(row["check"]["private"], 1, "{row}");
+    assert_eq!((world.pushed(), world.check.runs()), (first, vec![second]));
+}
+
+#[test]
+fn what_is_pushed_is_what_was_read_also_when_the_source_moves_meanwhile() {
+    let world = Mirrored::new(false);
+    let checked = world.commit("harmless");
+    let later = world.commit(&format!("then {WORD}"));
+    git(
+        &world.root,
+        &["-C", "src.git", "update-ref", "refs/heads/main", &checked],
+    );
+    fs::write(world.check.dir.join("move"), &later).unwrap();
+    let row = world.flush(EXECUTE);
+    assert_eq!(row["verdict"], "pushed", "{row}");
+    assert_eq!(
+        (world.pushed(), world.check.runs()),
+        (checked.clone(), vec![checked])
+    );
+
+    fs::remove_file(world.check.dir.join("move")).unwrap();
+    assert_eq!(world.flush(EXECUTE)["check"]["private"], 1);
+}
+
+#[test]
+fn licence_findings_are_reported_and_stop_only_when_the_operator_says_so() {
+    let world = Mirrored::new(false);
+    let first = world.commit("NOLICENCE");
+    let row = world.flush(EXECUTE);
+    assert_eq!(
+        (&row["verdict"], &row["check"]["licence"]),
+        (&json!("pushed"), &json!(1)),
+        "{row}"
+    );
+    assert_eq!(world.pushed(), first);
+    assert_eq!(world.events()[0]["stopped"], false);
+
+    world.commit("more");
+    let row = world.flush(&["--licence-stops", "flush", "--execute"]);
+    assert_eq!(
+        row["verdict"], "held: the exchange check refused it",
+        "{row}"
+    );
+    assert_eq!(world.pushed(), first);
+    assert_eq!(world.events()[1]["stopped"], true);
+    // without the setting the hold falls
+    assert_eq!(world.flush(EXECUTE)["verdict"], "pushed");
+}
+
+#[test]
+fn a_check_that_cannot_run_stops_the_push_and_is_tried_again() {
+    let world = Mirrored::new(false);
+    world.commit("harmless");
+    // without a pattern list nothing public goes out
+    let origin = format!("file://{}", world.root.join("dest").display());
+    assert!(gate_at(&world.root, true, None, &["enqueue", "o/r"]).success());
+    let row = gate_at(&world.root, true, Some(&origin), EXECUTE).json()["flush"][0].clone();
+    let verdict = row["verdict"].as_str().unwrap();
+    assert!(verdict.contains("no pattern list is configured"), "{row}");
+    assert_eq!(world.pushed(), "");
+
+    for (extra, why) in [
+        (
+            ["--check-program", "/no/such/program"],
+            "`cidx` cannot be run",
+        ),
+        (["--check-program", "false"], "its report cannot be read"),
+    ] {
+        let row = world.flush(&[extra[0], extra[1], "flush", "--execute"]);
+        let verdict = row["verdict"].as_str().unwrap();
+        assert!(
+            verdict.starts_with("held: the exchange check cannot run: "),
+            "{row}"
+        );
+        assert!(verdict.contains(why), "{row}");
+        assert_eq!(world.pushed(), "");
+    }
+    world.configure(false, "payload");
+    let row = world.flush(EXECUTE);
+    assert!(
+        row["verdict"].as_str().unwrap().contains("LFS payloads"),
+        "{row}"
+    );
+    let events = world.events();
+    assert_eq!(events.len(), 4);
+    assert!(
+        events
+            .iter()
+            .all(|e| e["stopped"] == true && e["error"].is_string()),
+        "{events:?}"
+    );
+
+    world.configure(false, "pointers");
+    assert_eq!(world.flush(EXECUTE)["verdict"], "pushed");
+}
+
+#[test]
+fn a_dry_run_reads_and_says_but_records_and_holds_nothing() {
+    let world = Mirrored::new(false);
+    world.commit(WORD);
+    let row = world.flush(&["flush"]);
+    assert_eq!(row["check"]["private"], 1, "{row}");
+    assert!(world.events().is_empty());
+    assert!(!world.root.join("state/diverged.json").exists());
+}
+
+#[test]
+fn a_refused_repository_is_not_created() {
+    let world = Mirrored::new(false);
+    fs::remove_dir_all(world.root.join("dest/o/r.git")).unwrap();
+    world.commit(WORD);
+    let github = Github::script(HERE);
+    let row = world.flush(&["flush", "--create", "--execute"]);
+    assert_eq!(
+        row["verdict"], "held: the exchange check refused it",
+        "{row}"
+    );
+    assert!(
+        github.log().iter().all(|call| !call.starts_with("POST ")),
+        "{:?}",
+        github.log()
+    );
 }

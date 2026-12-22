@@ -135,6 +135,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cevt"
+version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-infra/chqe.git?rev=0a780eced278a4ddbe36b9576d6fb90b0a761662#0a780eced278a4ddbe36b9576d6fb90b0a761662"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -164,6 +173,7 @@ dependencies = [
 name = "cfrgg"
 version = "0.5.6"
 dependencies = [
+ "cevt",
  "cfrgf",
  "cfrgl",
  "cidf",

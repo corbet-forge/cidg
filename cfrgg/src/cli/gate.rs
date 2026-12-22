@@ -2,6 +2,7 @@
 //! `flush` is a dry run unless `--execute` is given. The write credential is read from the environment variable named by
 //! `--token-env` at the last moment and goes to git through the environment, never through arguments or files.
 use crate::gate::{self, Config, Deny, Divergence, Entry, Hold, Kind, Ledger, Lfs, Queued};
+use crate::publish::{self, Events};
 use cfrgl::{process::Runner, Environment, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -19,6 +20,24 @@ pub struct Options {
     /// Environment variable that holds the GitHub write credential (only `flush --execute` and `dispatch --execute` read it).
     #[arg(long, default_value = "CFRG_GITHUB_TOKEN")]
     token_env: String,
+    /// The private values, one expression per line, for the exchange check before a public push. Without it no public
+    /// destination is created or pushed.
+    #[arg(long, env = "CFRG_PATTERN_LIST", value_name = "FILE")]
+    pattern_list: Option<PathBuf>,
+    /// The exchange check's program.
+    #[arg(
+        long,
+        env = "CFRG_CHECK_PROGRAM",
+        default_value = "cidx",
+        value_name = "PROGRAM"
+    )]
+    check_program: PathBuf,
+    /// Licence findings of the exchange check stop a push too; without it they are only reported.
+    #[arg(long, env = "CFRG_LICENCE_STOPS")]
+    licence_stops: bool,
+    /// The events file of the check's findings (default: events.jsonl in the state directory).
+    #[arg(long, env = "CFRG_EVENTS_FILE", value_name = "FILE")]
+    events_file: Option<PathBuf>,
     /// Base of the destination URLs; GitHub's, except in tests.
     #[arg(long, default_value = "https://github.com")]
     origin: String,
@@ -150,6 +169,15 @@ pub fn run(options: Options) -> Result<()> {
         )?,
         Action::Flush { create, execute } => flush(
             &config,
+            &publish::Settings {
+                program: options.check_program.clone(),
+                pattern_list: options.pattern_list.clone(),
+                licence_stops: options.licence_stops,
+                events: options
+                    .events_file
+                    .clone()
+                    .unwrap_or_else(|| config.state_dir.join("events.jsonl")),
+            },
             &options.token_env,
             &options.api,
             &options.origin,
@@ -1168,8 +1196,87 @@ fn dispatch(
     Ok(())
 }
 
+/// The exchange check's part of one flush.
+struct Publish<'a> {
+    settings: &'a publish::Settings,
+    events: Events,
+}
+
+/// What a public push may do.
+enum Verdict {
+    /// Nothing is published; the report's row.
+    Stop(Value),
+    /// The push may go on; the findings that do not stop it, if there are any.
+    Go(Option<Value>),
+}
+
+impl Publish<'_> {
+    /// Reads what `local` would publish on the destination of `name`. An executing flush records the findings and holds a
+    /// refused repository.
+    fn verdict(
+        &self,
+        config: &Config,
+        name: &str,
+        entry: &gate::RepoConfig,
+        local: &BTreeMap<String, String>,
+        diverged: &mut BTreeMap<String, Divergence>,
+        execute: bool,
+    ) -> Result<Verdict> {
+        if entry.private {
+            return Ok(Verdict::Go(None));
+        }
+        let fingerprint = publish::fingerprint(self.settings, local);
+        let held = diverged.get(name).filter(|d| d.hold == Hold::CheckRefused);
+        if let Some(previous) = held.filter(|d| d.fingerprint == fingerprint) {
+            return Ok(Verdict::Stop(json!({"repo": name,
+                "verdict": "held: the exchange check refused these refs; not read again until one changes",
+                "diverged": previous})));
+        }
+        let said = if entry.lfs == Lfs::Payload {
+            Err("LFS payloads are not read by the check".to_string())
+        } else {
+            publish::check(self.settings, &entry.source, local, &config.state_dir)
+        };
+        let stopped = match &said {
+            Ok(counts) => counts.stops(self.settings.licence_stops),
+            Err(_) => true,
+        };
+        let clean = said.as_ref().is_ok_and(publish::Counts::is_clean);
+        if execute {
+            if !clean {
+                self.events.record(now(), name, stopped, &said);
+            }
+            // a refusal stands; a check that could not run is tried again
+            let changed = if stopped && said.is_ok() {
+                let record = Divergence::new(
+                    diverged.get(name),
+                    now(),
+                    Hold::CheckRefused,
+                    Vec::new(),
+                    fingerprint,
+                );
+                diverged.insert(name.to_string(), record);
+                true
+            } else {
+                !stopped && diverged.remove(name).is_some()
+            };
+            if changed {
+                gate::save_diverged(&config.state_dir, diverged)?;
+            }
+        }
+        Ok(match said {
+            Ok(counts) if stopped => Verdict::Stop(json!({"repo": name,
+                "verdict": "held: the exchange check refused it", "check": counts.json()})),
+            Ok(counts) => Verdict::Go((!counts.is_clean()).then(|| counts.json())),
+            Err(why) => Verdict::Stop(json!({"repo": name,
+                "verdict": format!("held: the exchange check cannot run: {why}")})),
+        })
+    }
+}
+
 fn flush(
     config: &Config,
+    settings: &publish::Settings,
     token_env: &str,
     api: &str,
     origin: &str,
@@ -1212,6 +1319,10 @@ fn flush(
     if execute && diverged.len() != listed {
         gate::save_diverged(&config.state_dir, &diverged)?;
     }
+    let publish = Publish {
+        settings,
+        events: Events::new(&settings.events),
+    };
     let mut report = Vec::new();
     // Due renames first (their pace is the creations'): a copy must carry its new name before anything else is written.
     let (renamed, stop) = crate::cli::github_rename::flush_renames(
@@ -1315,6 +1426,13 @@ fn flush(
                 if deny == Deny::KillSwitch {
                     break;
                 }
+                continue;
+            }
+            // nothing is created for what would not be pushed
+            if let Verdict::Stop(row) =
+                publish.verdict(config, &name, entry, &local, &mut diverged, execute)?
+            {
+                report.push(row);
                 continue;
             }
             if !execute {
@@ -1423,7 +1541,14 @@ fn flush(
             .filter(|d| d.hold == Hold::PushRejected && d.fingerprint == fingerprint)
             .cloned();
         // Whatever held the repository before is gone, except a rejection of this very push.
-        if rejected_before.is_none() && diverged.remove(&name).is_some() && execute {
+        let refused = diverged
+            .get(&name)
+            .is_some_and(|d| d.hold == Hold::CheckRefused);
+        if (plan.is_empty() || !refused)
+            && rejected_before.is_none()
+            && diverged.remove(&name).is_some()
+            && execute
+        {
             gate::save_diverged(&config.state_dir, &diverged)?;
         }
         if plan.is_empty() {
@@ -1451,9 +1576,20 @@ fn flush(
             }
             continue;
         }
+        // The check belongs here: `local` holds the object ids the push below names.
+        let found = match publish.verdict(config, &name, entry, &local, &mut diverged, execute)? {
+            Verdict::Stop(row) => {
+                report.push(row);
+                continue;
+            }
+            Verdict::Go(found) => found,
+        };
         let changed = plan.updates.len();
         if !execute {
             let mut row = json!({"repo": name, "verdict": "would push", "lane": entry.lane, "refs_changed": changed});
+            if let Some(found) = &found {
+                row["check"] = found.clone();
+            }
             if !plan.prune.is_empty() {
                 row["pruned"] = json!(plan.prune);
             }
@@ -1628,6 +1764,9 @@ fn flush(
             (Ok(_), Ok(())) => {
                 queue.retain(|q| q.repo != name);
                 let mut row = json!({"repo": name, "verdict": "pushed", "lane": entry.lane, "refs_changed": changed});
+                if let Some(found) = found {
+                    row["check"] = found;
+                }
                 if !plan.prune.is_empty() {
                     row["pruned"] = json!(plan.prune);
                 }
@@ -1681,6 +1820,7 @@ fn flush(
             }
         }
     }
+    publish.events.finish();
     gate::save_queue(&config.state_dir, &queue)?;
     let mut summary = json!({"flush": report, "executed": execute});
     if !released.is_empty() {

@@ -7,6 +7,7 @@ description = "The GitHub write gate of cfrg: budgets, the ledger, the queue ord
 repository.workspace = true
 
 [dependencies]
+cevt.workspace = true
 cfrgl.workspace = true
 cfrgf.workspace = true
 cidf.workspace = true
