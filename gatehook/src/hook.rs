@@ -5,6 +5,10 @@
 //! ONE `cfrg gate flush` (writing only when `GATE_EXECUTE` is `1`, with `--create --execute`), and `cfrg gate status`.
 //! The exit code is the one of `cfrg gate status`; 1 for an empty repository argument, a failed source refresh or a
 //! failed enqueue; 0 when the repository is not listed or has no source. No limit and no retry is added here.
+//!
+//! A public repository (no `"private": true`) is refreshed through the exchange check ([`crate::check`]): a finding, or a
+//! check that cannot run, ends the call with 1 before the enqueue.
+use crate::check::{is_public, Mirror, Stop};
 use crate::sh::{cat_substitution, dirname, jq_raw, jq_truthy, strip_prefix, strip_suffix};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -30,6 +34,8 @@ pub struct Options {
     pub sync_key_file: Option<PathBuf>,
     /// The certificate authority file `git` trusts for the source forge.
     pub ca_file: Option<PathBuf>,
+    /// The deployment's private patterns, handed to `cidx check --patterns`; without them no public mirror is refreshed.
+    pub patterns: Option<PathBuf>,
     /// `GATE_EXECUTE` is `1`: the flush writes.
     pub execute: bool,
 }
@@ -46,6 +52,8 @@ pub struct Call {
 /// Runs a [`Call`] with the standard streams inherited and returns the exit code a shell would see.
 pub trait Exec {
     fn run(&mut self, call: &Call) -> i32;
+    /// Runs a [`Call`], returns its exit code and standard output, and discards its error output.
+    fn capture(&mut self, call: &Call) -> (i32, Vec<u8>);
 }
 
 /// `cfrg gate --config` ... for one subcommand.
@@ -219,28 +227,50 @@ pub fn run(
         }
     };
 
-    let refresh = if Path::new(&src).is_dir() {
-        git([
-            "-C",
-            src.as_str(),
-            "fetch",
-            "-q",
-            "--prune",
-            "--tags",
-            "origin",
-            "+refs/heads/*:refs/heads/*",
-            "+refs/tags/*:refs/tags/*",
-        ]
-        .map(String::from)
-        .to_vec())
+    let refreshed = if is_public(&config, &src) {
+        Mirror {
+            source: &src,
+            url: &url,
+            auth: &auth,
+            env: &env,
+            patterns: options.patterns.as_deref(),
+        }
+        .refresh(exec)
     } else {
-        git(["clone", "-q", "--mirror", url.as_str(), src.as_str()]
+        let refresh = if Path::new(&src).is_dir() {
+            git([
+                "-C",
+                src.as_str(),
+                "fetch",
+                "-q",
+                "--prune",
+                "--tags",
+                "origin",
+                "+refs/heads/*:refs/heads/*",
+                "+refs/tags/*:refs/tags/*",
+            ]
             .map(String::from)
             .to_vec())
+        } else {
+            git(["clone", "-q", "--mirror", url.as_str(), src.as_str()]
+                .map(String::from)
+                .to_vec())
+        };
+        match exec.run(&refresh) {
+            0 => Ok(()),
+            _ => Err(Stop::Source),
+        }
     };
-    if exec.run(&refresh) != 0 {
-        let _ = writeln!(out, "gate: source refresh failed for {repo}");
-        return 1;
+    match refreshed {
+        Ok(()) => {}
+        Err(Stop::Source) => {
+            let _ = writeln!(out, "gate: source refresh failed for {repo}");
+            return 1;
+        }
+        Err(Stop::Check(why)) => {
+            let _ = writeln!(out, "gate: {repo} is public and not enqueued: {why}");
+            return 1;
+        }
     }
     if exec.run(&gate(options, &["enqueue", &key], &env)) != 0 {
         return 1;
@@ -260,17 +290,35 @@ pub fn run(
         }
         let queued_forge = strip_suffix(strip_prefix(&queued_src, &prefix), ".git").to_owned();
         mkdir_p(&dirname(&queued_src), err);
-        let clone = git([
-            "clone",
-            "-q",
-            "--mirror",
-            &format!("{}/{queued_forge}.git", options.forge_url),
-            queued_src.as_str(),
-        ]
-        .map(String::from)
-        .to_vec());
-        if exec.run(&clone) != 0 {
-            let _ = writeln!(out, "gate: source clone failed for {name}");
+        let queued_url = format!("{}/{queued_forge}.git", options.forge_url);
+        let cloned = if is_public(&config, &queued_src) {
+            Mirror {
+                source: &queued_src,
+                url: &queued_url,
+                auth: &auth,
+                env: &env,
+                patterns: options.patterns.as_deref(),
+            }
+            .refresh(exec)
+        } else {
+            let clone = git(
+                ["clone", "-q", "--mirror", &queued_url, queued_src.as_str()]
+                    .map(String::from)
+                    .to_vec(),
+            );
+            match exec.run(&clone) {
+                0 => Ok(()),
+                _ => Err(Stop::Source),
+            }
+        };
+        match cloned {
+            Ok(()) => {}
+            Err(Stop::Source) => {
+                let _ = writeln!(out, "gate: source clone failed for {name}");
+            }
+            Err(Stop::Check(why)) => {
+                let _ = writeln!(out, "gate: {name} is public and not mirrored: {why}");
+            }
         }
     }
 

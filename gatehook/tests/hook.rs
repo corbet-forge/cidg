@@ -33,6 +33,10 @@ impl Exec for Fake {
         }
         0
     }
+
+    fn capture(&mut self, call: &Call) -> (i32, Vec<u8>) {
+        panic!("a private repository is not checked: {call:?}")
+    }
 }
 
 struct World {
@@ -57,6 +61,7 @@ impl World {
             forge_token_file: Some(self.dir.path().join("forge-token")),
             sync_key_file: Some(self.dir.path().join("sync-key")),
             ca_file: Some(self.dir.path().join("ca.crt")),
+            patterns: None,
             execute,
         }
     }
@@ -69,12 +74,12 @@ fn world(extra_queue: &[&str]) -> World {
     let config = json!({
         "budgets": {"pushes_per_day": 600},
         "repos": {
-            "example-org/example-app": {"source": src("example-org/example-app")},
-            "example-org/old-name": {"source": src("example-org/new-name")},
-            "example-org/zzz-name": {"source": src("example-org/new-name")},
+            "example-org/example-app": {"private": true, "source": src("example-org/example-app")},
+            "example-org/old-name": {"private": true, "source": src("example-org/new-name")},
+            "example-org/zzz-name": {"private": true, "source": src("example-org/new-name")},
             "example-org/no-source": {},
-            "example-org/queued": {"source": src("example-org/queued")},
-            "example-org/queued-two": {"source": src("example-org/queued-two")},
+            "example-org/queued": {"private": true, "source": src("example-org/queued")},
+            "example-org/queued-two": {"private": true, "source": src("example-org/queued-two")},
         }
     });
     std::fs::write(dir.path().join("gate-config.json"), config.to_string()).unwrap();
