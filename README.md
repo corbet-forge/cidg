@@ -6,7 +6,7 @@
 
 The gate letter of the forge family `cid`: the tools around the paced write gate that carries a forge's repositories to outside forges (GitHub, GitLab, Bitbucket) and the files that gate reads.
 
-The packages of this letter are the members of one Cargo workspace, each in a directory of its own. Code shared with other letters (`pyjson`, `cliargs`) comes from the library letter `cidl` as a git dependency on a published revision; the placement tools (`apply-transfers`, `record-ids`) are in the letter `cidp`.
+The packages of this letter are the members of one Cargo workspace, each in a directory of its own. Code shared with other letters (`pyjson`, `cliargs`) comes from the library letter `cidl` as a git dependency on its main branch; the placement tools (`apply-transfers`, `record-ids`) are in the letter `cidp`.
 
 | Package | Kind | What |
 |---|---|---|
