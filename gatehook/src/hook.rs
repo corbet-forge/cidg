@@ -7,8 +7,10 @@
 //! failed enqueue; 0 when the repository is not listed or has no source. No limit and no retry is added here.
 //!
 //! A public repository (no `"private": true`) is refreshed through the exchange check ([`crate::check`]): a finding, or a
-//! check that cannot run, ends the call with 1 before the enqueue.
-use crate::check::{is_public, Mirror, Stop};
+//! check that cannot run, ends the call with 1 before the enqueue, and is written down ([`crate::refused`]). Before the
+//! flush, every public mirror that never passed the check is removed.
+use crate::check::{discard_unchecked, is_public, lock, unmark, Mirror, Stop};
+use crate::refused;
 use crate::sh::{cat_substitution, dirname, jq_raw, jq_truthy, strip_prefix, strip_suffix};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -256,19 +258,26 @@ pub fn run(
                 .map(String::from)
                 .to_vec())
         };
-        match exec.run(&refresh) {
-            0 => Ok(()),
-            _ => Err(Stop::Source),
+        match lock(&src).and_then(|held| unmark(&src).map(|()| held)) {
+            Ok(_held) => match exec.run(&refresh) {
+                0 => Ok(()),
+                _ => Err(Stop::Source),
+            },
+            Err(e) => {
+                let _ = writeln!(err, "cidg-hook: {src}: {e}");
+                Err(Stop::Source)
+            }
         }
     };
     match refreshed {
-        Ok(()) => {}
+        Ok(()) => refused::note(state, &config, &key, None, err),
         Err(Stop::Source) => {
             let _ = writeln!(out, "gate: source refresh failed for {repo}");
             return 1;
         }
         Err(Stop::Check(why)) => {
             let _ = writeln!(out, "gate: {repo} is public and not enqueued: {why}");
+            refused::note(state, &config, &key, Some(&why), err);
             return 1;
         }
     }
@@ -276,6 +285,17 @@ pub fn run(
         return 1;
     }
 
+    // A flush pushes whatever a queued repository's mirror holds, so no unchecked public mirror may be left for it.
+    let stuck = discard_unchecked(&config, state);
+    if !stuck.is_empty() {
+        for failed in stuck {
+            let _ = writeln!(
+                err,
+                "cidg-hook: an unchecked mirror cannot be removed: {failed}"
+            );
+        }
+        return 1;
+    }
     // Every queued repository needs its source to flush. One that has none yet is cloned once here; after that its own
     // push events keep it fresh. Only missing mirrors are cloned, so a steady-state call does no extra work.
     let queue = std::fs::read_to_string(format!("{state}/gate/queue.json"))
@@ -312,12 +332,13 @@ pub fn run(
             }
         };
         match cloned {
-            Ok(()) => {}
+            Ok(()) => refused::note(state, &config, &name, None, err),
             Err(Stop::Source) => {
                 let _ = writeln!(out, "gate: source clone failed for {name}");
             }
             Err(Stop::Check(why)) => {
                 let _ = writeln!(out, "gate: {name} is public and not mirrored: {why}");
+                refused::note(state, &config, &name, Some(&why), err);
             }
         }
     }

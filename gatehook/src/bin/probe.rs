@@ -11,7 +11,8 @@ cidg-flag-probe: the daily probe of outside git forge organisations
                   [--listen ADDR] [--serve-seconds N] [--pause-ms N] [--now TIME]
                   [--site-base URL] [--api-base URL]
 
-  --state DIR          flags.json, events.log, flag-errors.json and paused/<org> are kept here
+  --state DIR          flags.json, events.log, flag-errors.json and paused/<org> are kept here; gate/refused.json
+                       (written by cidg-hook) is read for the count of refused repositories
   --orgs FILE          the declaration: {\"orgs\": {\"<org>\": {\"expected\": \"normal\" | \"flagged\"}}}
   --www DIR            the directory the metrics file is written to
   --user-agent TEXT    the User-Agent of the anonymous requests

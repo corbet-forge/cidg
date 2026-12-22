@@ -159,6 +159,9 @@ github_flag_probe_last_success_timestamp_seconds{org=\"mid\"} 1767417000
 github_flag_probe_errors_total{org=\"alpha\"} 0
 github_flag_probe_errors_total{org=\"zeta\"} 0
 github_flag_probe_errors_total{org=\"mid\"} 1
+# HELP github_flag_probe_gate_refused_repositories Repositories the exchange check refused and has not passed since (gate/refused.json)
+# TYPE github_flag_probe_gate_refused_repositories gauge
+github_flag_probe_gate_refused_repositories 0
 ";
     assert_eq!(metrics, want);
 }
@@ -226,4 +229,20 @@ fn the_metrics_are_served_for_the_given_time() {
     assert!(get("/metrics").ends_with("x 1\n"));
     assert!(get("/nothing").starts_with("HTTP/1.0 404"));
     server.join().unwrap().unwrap();
+}
+
+#[test]
+fn the_refused_repositories_are_counted_and_an_unreadable_file_gives_no_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("orgs.json"), r#"{"orgs": {}}"#).unwrap();
+    std::fs::create_dir_all(dir.path().join("state/gate")).unwrap();
+    let refused = dir.path().join("state/gate/refused.json");
+    let metrics = || {
+        run(&options(dir.path(), "2026-01-01T00:00:00Z"), &table(&[])).unwrap();
+        read(&dir.path().join("www"), "metrics")
+    };
+    std::fs::write(&refused, r#"{"o/a": {}, "o/b": {}}"#).unwrap();
+    assert!(metrics().contains("\ngithub_flag_probe_gate_refused_repositories 2\n"));
+    std::fs::write(&refused, "{").unwrap();
+    assert!(!metrics().contains("gate_refused_repositories"));
 }

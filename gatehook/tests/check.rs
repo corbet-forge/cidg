@@ -177,9 +177,25 @@ impl World {
             execute: true,
         }
     }
+    /// Says in the gate configuration whether `o/app` is private.
+    fn set_private(&self, private: bool) {
+        let path = self.path("gate-config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["repos"]["o/app"]["private"] = json!(private);
+        std::fs::write(path, config.to_string()).unwrap();
+    }
+    fn refused(&self) -> serde_json::Value {
+        std::fs::read_to_string(self.path("state/gate/refused.json"))
+            .map(|text| serde_json::from_str(&text).unwrap())
+            .unwrap_or_default()
+    }
     fn push(&self, stand: &mut Stand, patterns: bool) -> (i32, String) {
+        self.push_of("o/app", stand, patterns)
+    }
+    fn push_of(&self, repo: &str, stand: &mut Stand, patterns: bool) -> (i32, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&self.options(patterns), "o/app", stand, &mut out, &mut err);
+        let code = run(&self.options(patterns), repo, stand, &mut out, &mut err);
         assert_eq!(String::from_utf8(err).unwrap(), "");
         (code, String::from_utf8(out).unwrap())
     }
@@ -377,4 +393,77 @@ fn a_queued_public_repository_without_a_mirror_is_checked_before_it_is_cloned() 
     );
     assert!(!w.mirror("other").exists());
     assert_eq!(stand.gate(), ["enqueue", "flush", "status"]);
+}
+
+#[test]
+fn a_repository_queued_while_private_is_not_flushed_unchecked_once_it_is_public() {
+    let w = World::new(json!(true));
+    w.commit("app", "planted");
+    w.push(&mut Stand::new(Cidx::Reads), true);
+    assert!(w.mirror("app").is_dir());
+    std::fs::write(w.path("state/gate/queue.json"), r#"[{"repo":"o/app"}]"#).unwrap();
+    w.set_private(false);
+    // the push of another repository runs the flush
+    let mut stand = Stand::new(Cidx::Reads);
+    let (code, out) = w.push_of("o/other", &mut stand, true);
+    assert_eq!(code, 0);
+    assert!(
+        out.starts_with("gate: o/app is public and not mirrored: the exchange check found"),
+        "{out}"
+    );
+    assert!(!w.mirror("app").exists(), "nothing is left for a flush");
+    assert_eq!(stand.gate(), ["enqueue", "flush", "status"]);
+}
+
+#[test]
+fn a_mirror_without_the_mark_is_cloned_again_through_the_check() {
+    let w = World::new(json!(false));
+    w.push(&mut Stand::new(Cidx::Reads), true);
+    let marker = w.mirror("app").join("cidg-checked");
+    assert!(marker.is_file());
+    // as an older version left it: refs nobody checked, no mark
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::write(w.mirror("app").join("leftover"), "").unwrap();
+    let tip = w.commit("app", "second");
+    let mut stand = Stand::new(Cidx::Reads);
+    assert_eq!(w.push(&mut stand, true).0, 0);
+    assert!(marker.is_file() && !w.mirror("app").join("leftover").exists());
+    assert_eq!(w.published("app"), format!("refs/heads/main {tip}"));
+    // a private refresh takes the mark away
+    w.set_private(true);
+    w.push(&mut Stand::new(Cidx::Reads), true);
+    assert!(w.mirror("app").is_dir() && !marker.exists());
+}
+
+#[test]
+fn a_second_call_cannot_slip_refs_under_the_names_being_checked() {
+    let w = World::new(json!(false));
+    w.push(&mut Stand::new(Cidx::Reads), true);
+    w.commit("app", "clean");
+    let mirror = w.mirror("app").display().to_string();
+    let held = gatehook::check::lock(&mirror).unwrap();
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| w.push(&mut Stand::new(Cidx::Reads), true).0);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!call.is_finished(), "the call waits for the mirror's lock");
+        drop(held);
+        assert_eq!(call.join().unwrap(), 0);
+    });
+}
+
+#[test]
+fn a_refusal_is_written_down_until_the_repository_passes() {
+    let w = World::new(json!(false));
+    w.commit("app", "planted");
+    w.push(&mut Stand::new(Cidx::Reads), true);
+    let refused = w.refused();
+    let entry = &refused["o/app"];
+    assert_eq!(refused.as_object().unwrap().len(), 1);
+    assert!(entry["why"].as_str().unwrap().contains("private: host"));
+    assert!(entry["time"].as_str().unwrap().ends_with('Z'));
+    assert!(!refused.to_string().contains("planted"), "{refused}");
+    // history rewritten without the value
+    sh(&w.work("app"), &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_eq!(w.push(&mut Stand::new(Cidx::Reads), true).0, 0);
+    assert_eq!(w.refused(), json!({}));
 }

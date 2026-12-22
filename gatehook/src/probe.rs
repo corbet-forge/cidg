@@ -5,7 +5,8 @@
 //! answer `unknown` (counted, nothing else changes). The state is kept in `<state>/flags.json`, the changes are logged to
 //! `<state>/events.log`, the unclear answers are counted in `<state>/flag-errors.json`, and a flagged organisation gets the
 //! directory `<state>/paused/<org>`, which the probe never removes. At the end the result is written as Prometheus text
-//! metrics, and served for a few minutes so that a scrape catches two samples.
+//! metrics, and served for a few minutes so that a scrape catches two samples. One more gauge counts the repositories the
+//! hook's exchange check holds back ([`crate::refused`]).
 use crate::clock;
 use crate::sh::jq_raw;
 use crate::Result;
@@ -247,6 +248,14 @@ pub fn run(options: &Options, ask: &dyn Ask) -> Result<()> {
             .unwrap_or_else(|| "0".into());
         text.push_str(&format!(
             "github_flag_probe_errors_total{{org=\"{org}\"}} {count}\n"
+        ));
+    }
+    // the gate's own state lies in the same directory; a file that cannot be read gives no sample, not a zero
+    if let Some(refused) = crate::refused::count(state) {
+        text.push_str("# HELP github_flag_probe_gate_refused_repositories Repositories the exchange check refused and has not passed since (gate/refused.json)\n");
+        text.push_str("# TYPE github_flag_probe_gate_refused_repositories gauge\n");
+        text.push_str(&format!(
+            "github_flag_probe_gate_refused_repositories {refused}\n"
         ));
     }
     std::fs::create_dir_all(&options.www).map_err(|e| format!("{}: {e}", options.www.display()))?;

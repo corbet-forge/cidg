@@ -13,6 +13,7 @@ pub mod check;
 pub mod clock;
 pub mod hook;
 pub mod probe;
+pub mod refused;
 pub mod sh;
 
 /// An error is a message; the binary prints it and exits 1.

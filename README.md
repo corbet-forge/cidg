@@ -16,7 +16,7 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 
 ## The exchange check
 
-A repository whose entry in the gate configuration does not say `"private": true` is public. Before `cidg-hook` enqueues one, the new state has to pass `cidx check --history <mirror> --rev <commit> --patterns FILE --require-patterns --format json` (the program `cidx` of the letter `cidx`, found on `PATH`; `FILE` is `cidg-hook --patterns`), once for every commit of `git merge-base --independent` over the branch and tag tips, so that everything a flush would push is read, history included.
+A repository whose entry in the gate configuration does not say `"private": true` is public. Before `cidg-hook` enqueues one, the new state has to pass `cidx check --history <mirror> --rev <commit> --patterns FILE --require-patterns --format json` (the program `cidx` of the letter `cidx`, found on `PATH`; `FILE` is `cidg-hook --patterns`), once for every commit of `git merge-base --independent` over the branch and tag tips, so that the history behind every branch and tag a flush would push is walked. What `cidx check --history` does not read today is listed below.
 
 | Case | What happens |
 |---|---|
@@ -24,7 +24,11 @@ A repository whose entry in the gate configuration does not say `"private": true
 | a finding | exit 1, no enqueue, no flush; one line names the part and kind of the findings, never a value or a path |
 | the check cannot run (no `--patterns`, no `cidx`, a configuration error, a report that does not fit, a ref that names no commit) | exit 1, no enqueue, no flush |
 
-The new refs wait under `refs/cidg/incoming/` (a new mirror is cloned beside its place) until they have passed, so a refused state reaches no branch or tag of the mirror: a repository that an earlier call queued can still be flushed, with the last state that passed. A queued repository without a mirror is checked the same way before it is cloned. A mirror that was filled before this check existed is checked at its repository's next push. Annotated tag messages, ref names and LFS payloads are not read by `cidx check`.
+A refusal is kept in `<state>/gate/refused.json` (gate key, time, the same line without values) until the repository passes; `cidg-flag-probe` exports the number of entries as `github_flag_probe_gate_refused_repositories`. The alert on it belongs to the deployment.
+
+The new refs wait under `refs/cidg/incoming/` (a new mirror is cloned beside its place) until they have passed, so a refused state reaches no branch or tag of the mirror: a repository that an earlier call queued can still be flushed, with the last state that passed. A mirror that passed carries the file `cidg-checked`, which a refresh of a private repository removes; before the flush every public mirror without it (filled while the repository was private, or by an earlier version) is removed, and a queued repository without a mirror is checked before it is cloned. A lock file beside each mirror (`<mirror>.lock`) is held from the fetch until the refs have moved.
+
+Gaps of `cidx check --history` as it is, each of which lets a value through: content that only a merge commit brings in; the rest of a commit's diff after a `\x01` byte; the path of a pure rename or of an empty file; annotated tag messages; ref names; the names and addresses of authors and committers; LFS payloads.
 
 ## Deliberate differences from the former scripts
 

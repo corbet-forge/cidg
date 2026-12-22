@@ -5,6 +5,11 @@
 //! `refs/cidg/incoming/`, which no flush pushes; a new mirror is cloned beside its place), checked, and only then moved.
 //! A refused state therefore never reaches `refs/heads` or `refs/tags`, and the other queued repositories go out as before.
 //!
+//! A mirror that passed carries the file [`MARKER`]; a refresh without a check (a private repository) removes it. A public
+//! mirror without it (filled while the repository was private, or before this check) is not evidence of anything: it is
+//! removed and cloned again through the check. One file lock per mirror ([`lock`]) covers everything from the fetch to the
+//! move, so that a second call cannot put other refs under the names the first one checked.
+//!
 //! The check runs once for every commit of `git merge-base --independent` over the branch and tag tips, with `--history`:
 //! together that is everything the refs reach, also what a later commit removed again. Nothing of a found value is passed
 //! on: of a report only the part and the kind of each finding are read, and the child's error output is discarded (it can
@@ -14,10 +19,70 @@ use crate::sh::jq_raw;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// Where the refs of a public source wait for the check.
 const INCOMING: &str = "refs/cidg/incoming";
+
+/// The file inside a mirror that says its branches and tags passed the check.
+pub const MARKER: &str = "cidg-checked";
+
+/// The exclusive lock of one mirror (`<mirror>.lock`), held until it is dropped; a second caller waits.
+pub fn lock(source: &str) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(format!("{source}.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Takes a mirror's mark away, before refs go into it unchecked.
+pub fn unmark(source: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(Path::new(source).join(MARKER)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Removes every public mirror under `<state>/src/` that has no mark, so that no flush can push from it. A source outside
+/// that directory is not a mirror of this gate and is never removed.
+pub fn discard_unchecked(config: &Value, state: &str) -> Vec<String> {
+    let sources: BTreeSet<String> = config
+        .get("repos")
+        .and_then(Value::as_object)
+        .map(|repos| {
+            repos
+                .values()
+                .filter_map(|entry| entry.get("source").map(jq_raw))
+                .collect()
+        })
+        .unwrap_or_default();
+    let prefix = format!("{state}/src/");
+    let mut failed = Vec::new();
+    for source in sources {
+        let unchecked = || Path::new(&source).is_dir() && !Path::new(&source).join(MARKER).exists();
+        let inside = source.starts_with(&prefix) && !source.split('/').any(|part| part == "..");
+        if !inside || !is_public(config, &source) || !unchecked() {
+            continue;
+        }
+        // look again under the lock: another call may just have put a checked mirror there
+        let removed = lock(&source).and_then(|_held| {
+            if unchecked() {
+                std::fs::remove_dir_all(&source)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = removed {
+            failed.push(format!("{source}: {e}"));
+        }
+    }
+    failed
+}
 
 /// Why a public source mirror did not take the new state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,11 +136,19 @@ impl Mirror<'_> {
         let patterns = self.patterns.ok_or_else(|| {
             Stop::Check("the exchange check cannot run: no --patterns file was given".into())
         })?;
-        if Path::new(self.source).is_dir() {
-            self.update(exec, patterns)
-        } else {
-            self.create(exec, patterns)
+        let place = |e: std::io::Error| {
+            Stop::Check(format!(
+                "the exchange check cannot run: the mirror cannot be prepared: {e}"
+            ))
+        };
+        let _held = lock(self.source).map_err(place)?;
+        if Path::new(self.source).join(MARKER).is_file() {
+            return self.update(exec, patterns);
         }
+        if Path::new(self.source).is_dir() {
+            std::fs::remove_dir_all(self.source).map_err(place)?;
+        }
+        self.create(exec, patterns)
     }
 
     fn create(&self, exec: &mut dyn Exec, patterns: &Path) -> Result<(), Stop> {
@@ -89,7 +162,8 @@ impl Mirror<'_> {
             Err(Stop::Source)
         };
         let placed = checked.and_then(|()| {
-            std::fs::rename(&beside, self.source)
+            std::fs::write(Path::new(&beside).join(MARKER), "")
+                .and_then(|()| std::fs::rename(&beside, self.source))
                 .map_err(|e| Stop::Check(format!("the checked mirror cannot be put in place: {e}")))
         });
         if placed.is_err() {
