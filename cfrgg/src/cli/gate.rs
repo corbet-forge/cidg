@@ -1325,7 +1325,19 @@ fn flush(
     if execute && diverged.len() != listed {
         gate::save_diverged(&config.state_dir, &diverged)?;
     }
+    // every repository that is private now is noted, whoever pushed it: once it turns public, its first check reads everything
     let mut unread = gate::load_unread(&config.state_dir)?;
+    let noted = unread.len();
+    unread.extend(
+        config
+            .repos
+            .iter()
+            .filter(|(_, entry)| entry.private)
+            .map(|(name, _)| name.clone()),
+    );
+    if execute && unread.len() != noted {
+        gate::save_unread(&config.state_dir, &unread)?;
+    }
     let publish = Publish {
         settings,
         events: Events::new(&settings.events),
@@ -1696,10 +1708,6 @@ fn flush(
             format!("{force}{}:{name}", local[name])
         }));
         push_args.extend(plan.prune.iter().map(|branch| format!(":{branch}")));
-        // noted before the push: one that half happens must not leave anything taken as read
-        if entry.private && unread.insert(name.clone()) {
-            gate::save_unread(&config.state_dir, &unread)?;
-        }
         let pushed = Runner::new(
             entry.source.clone(),
             environment.clone(),

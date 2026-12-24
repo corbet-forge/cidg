@@ -1071,8 +1071,8 @@ pub fn load_diverged(state_dir: &Path) -> Result<BTreeMap<String, Divergence>> {
     }
 }
 
-/// The repositories whose destination holds what the exchange check never read, because it was pushed while the repository
-/// was private: the first check after it turns public reads everything.
+/// The repositories whose destination may hold what the exchange check never read, because the repository has been private:
+/// the first check after it turns public reads everything.
 pub fn load_unread(state_dir: &Path) -> Result<BTreeSet<String>> {
     match fs::read_to_string(state_dir.join("unread.json")) {
         Ok(text) => Ok(serde_json::from_str(&text)?),

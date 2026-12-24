@@ -20,7 +20,7 @@ A destination whose entry in the gate configuration does not say `"private": tru
 
 `cidx check --history <source> --rev <main> --refs <file> --patterns <list> --report-only date [--not <commit of the destination>]... --require-patterns --format json`
 
-and pushes those same ids. A ref that moves meanwhile goes out with a later flush, after its own check. So it does not matter when a repository turned public, what an earlier call queued or how two calls overlap. Commits the destination has already are not read, and of the branches and tags only those that are new or moved: what is there cannot be made private by holding a later push. A destination that does not exist is read in full, and so is the first push of a repository that turns public after the gate pushed it as private (`unread.json` in the state directory).
+and pushes those same ids. A ref that moves meanwhile goes out with a later flush, after its own check. So it does not matter when a repository turned public, what an earlier call queued or how two calls overlap. Commits the destination has already are not read, and of the branches and tags only those that are new or moved: what is there cannot be made private by holding a later push. A destination that does not exist is read in full, and so is the first push of a repository that turns public: every flush notes the repositories the configuration calls private (`unread.json` in the state directory), whoever pushed to them before. A repository that had turned public before the first flush of this version is not known as such: run `cidx check --history` over it once.
 
 | Outcome | What happens |
 |---|---|

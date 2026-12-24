@@ -1290,3 +1290,24 @@ fn a_hold_of_another_version_holds_and_does_not_fail_the_flush() {
     );
     assert_eq!(world.pushed(), "");
 }
+
+#[test]
+fn what_a_private_repository_got_without_this_check_is_read_when_it_turns_public() {
+    let world = Mirrored::new(true);
+    world.commit(&format!("set up {WORD}"));
+    // it is on the destination, but no flush of this gate put it there
+    git(
+        &world.root.join("work"),
+        &["push", "-q", "../dest/o/r.git", "HEAD:refs/heads/main"],
+    );
+    let there = world.pushed();
+    assert_eq!(world.flush(EXECUTE)["verdict"], "in sync, dequeued");
+    world.configure(false, "pointers");
+    world.commit("harmless");
+    let row = world.flush(EXECUTE);
+    assert_eq!(
+        row["verdict"], "held: the exchange check refused it",
+        "{row}"
+    );
+    assert_eq!(world.pushed(), there);
+}
