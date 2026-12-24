@@ -910,16 +910,20 @@ fn a_relay_head_on_the_copy_survives_the_flush_and_each_arriving_tag_is_hinted()
 /// finding, one with `NOLICENCE` a licence finding. A file `move` beside it names an object that `main` moves to while it
 /// reads, as a fetch of another call would.
 const CHECK: &str = r#"#!/bin/sh
-repo=$3 refs=$7 list=$9 dir=${0%/*}
+repo=$3 rev=$5 refs=$7 list=$9 dir=${0%/*}
 ids=$(cut -d' ' -f1 "$refs")
 echo $ids >> "$dir/read"
-said=$(git -C "$repo" log --format=%B $ids)
+not=
+while [ $# -gt 0 ]; do if [ "$1" = --not ]; then not="$not ^$2"; fi; shift; done
+said=$(git -C "$repo" log --format=%B $rev $ids $not)
 found=
 if echo "$said" | grep -q -f "$list"; then found='{"part":"private","kind":"private-identifier"}'; fi
-if echo "$said" | grep -q NOLICENCE; then found="$found${found:+,}"'{"part":"licence","kind":"missing-licence"}'; fi
+# the licence part reads the tree at the revision, whatever is there already
+if git -C "$repo" log --format=%B $rev | grep -q NOLICENCE; then found="$found${found:+,}"'{"part":"licence","kind":"missing-licence"}'; fi
+if echo "$said" | grep -q DATED; then found="$found${found:+,}"'{"part":"private","kind":"date","report_only":true}'; fi
 if [ -f "$dir/move" ]; then git -C "$repo" update-ref refs/heads/main "$(cat "$dir/move")"; fi
 echo "{\"findings\":[$found]}"
-[ -z "$found" ]
+[ -z "$(echo "$found" | sed 's/{[^}]*report_only[^}]*}//g; s/,//g')" ]
 "#;
 
 /// The private word of these tests.
@@ -953,7 +957,7 @@ impl Checked {
             Box::leak(self.dir.join(name).display().to_string().into_boxed_str())
         };
         let mut all = Vec::new();
-        for (option, file) in [("--check-program", "cidx"), ("--pattern-list", "list")] {
+        for (option, file) in [("--check-program", "cidx"), ("--patterns", "list")] {
             if !args.contains(&option) {
                 all.extend([option, path(file)]);
             }
@@ -1233,4 +1237,56 @@ fn a_refused_repository_is_not_created() {
         "{:?}",
         github.log()
     );
+}
+
+#[test]
+fn what_the_destination_has_already_is_not_judged_again() {
+    let world = Mirrored::new(false);
+    world.commit(&format!("set up {WORD}"));
+    // it is there already, however it got there
+    git(
+        &world.root.join("work"),
+        &["push", "-q", "../dest/o/r.git", "HEAD:refs/heads/main"],
+    );
+    let next = world.commit("harmless");
+    let row = world.flush(EXECUTE);
+    assert_eq!(row["verdict"], "pushed", "{row}");
+    assert_eq!(world.pushed(), next);
+    world.commit(&format!("again {WORD}"));
+    let row = world.flush(EXECUTE);
+    assert_eq!(
+        row["verdict"], "held: the exchange check refused it",
+        "{row}"
+    );
+    assert_eq!(world.pushed(), next);
+}
+
+#[test]
+fn a_kind_that_is_only_reported_does_not_hold() {
+    let world = Mirrored::new(false);
+    let first = world.commit("DATED");
+    let row = world.flush(EXECUTE);
+    assert_eq!(
+        (&row["verdict"], &row["check"]["report_only"]),
+        (&json!("pushed"), &json!(1)),
+        "{row}"
+    );
+    assert_eq!(world.pushed(), first);
+}
+
+#[test]
+fn a_hold_of_another_version_holds_and_does_not_fail_the_flush() {
+    let world = Mirrored::new(false);
+    world.commit(&format!("set up {WORD}"));
+    world.flush(EXECUTE);
+    let file = world.root.join("state/diverged.json");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("check-refused"), "{text}");
+    fs::write(&file, text.replace("check-refused", "a-later-word")).unwrap();
+    let row = world.flush(EXECUTE);
+    assert_eq!(
+        row["verdict"], "held, unknown reason; not pushed, see status",
+        "{row}"
+    );
+    assert_eq!(world.pushed(), "");
 }

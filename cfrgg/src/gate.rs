@@ -15,7 +15,7 @@
 //! organisation is flagged is information (`cfrg gate status`), not a reason to stop a write.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -836,6 +836,9 @@ pub enum Hold {
     /// The exchange check refused what the push would publish on a public destination (`crate::publish`); it is not read
     /// again until a ref, the pattern list or the licence setting changes.
     CheckRefused,
+    /// A word of another version of the gate, as a rollback meets it: held until a person removes the record.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Hold {
@@ -847,6 +850,7 @@ impl Hold {
             Self::ForeignCopyOnly => "a copy-only ref holds commits by someone else",
             Self::PushRejected => "the destination rejected the push",
             Self::CheckRefused => "the exchange check refused it",
+            Self::Unknown => "held, unknown reason",
         }
     }
 }
@@ -1065,6 +1069,25 @@ pub fn load_diverged(state_dir: &Path) -> Result<BTreeMap<String, Divergence>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// The repositories whose destination holds what the exchange check never read, because it was pushed while the repository
+/// was private: the first check after it turns public reads everything.
+pub fn load_unread(state_dir: &Path) -> Result<BTreeSet<String>> {
+    match fs::read_to_string(state_dir.join("unread.json")) {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn save_unread(state_dir: &Path, names: &BTreeSet<String>) -> Result<()> {
+    fs::create_dir_all(state_dir)?;
+    let target = state_dir.join("unread.json");
+    let partial = state_dir.join("unread.json.new");
+    fs::write(&partial, serde_json::to_string_pretty(names)?)?;
+    fs::rename(partial, target)?;
+    Ok(())
 }
 
 pub fn save_diverged(state_dir: &Path, held: &BTreeMap<String, Divergence>) -> Result<()> {

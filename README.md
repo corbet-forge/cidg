@@ -16,27 +16,28 @@ The packages of this letter are the members of one Cargo workspace, each in a di
 
 ## The exchange check
 
-A destination whose entry in the gate configuration does not say `"private": true` is public. `cfrg gate flush` creates or pushes it only after `cidx check` (the program of the letter `cidx`) has passed exactly what the push publishes: the flush takes the branches and tags of the source once, hands their names and object ids to
+A destination whose entry in the gate configuration does not say `"private": true` is public. `cfrg gate flush` creates or pushes it only after `cidx check` (the program of the letter `cidx`) has passed what the push adds there: the flush takes the branches and tags of the source once, hands their names and object ids to
 
-`cidx check --history <source> --rev <main> --refs <file> --pattern-list <list> --require-patterns --format json`
+`cidx check --history <source> --rev <main> --refs <file> --patterns <list> --report-only date [--not <commit of the destination>]... --require-patterns --format json`
 
-and pushes those same ids. A ref that moves meanwhile goes out with a later flush, after its own check. So it does not matter when a repository turned public, what an earlier call queued or how two calls overlap. The whole history behind every branch and tag is read each time.
+and pushes those same ids. A ref that moves meanwhile goes out with a later flush, after its own check. So it does not matter when a repository turned public, what an earlier call queued or how two calls overlap. Commits the destination has already are not read, and of the branches and tags only those that are new or moved: what is there cannot be made private by holding a later push. A destination that does not exist is read in full, and so is the first push of a repository that turns public after the gate pushed it as private (`unread.json` in the state directory).
 
 | Outcome | What happens |
 |---|---|
 | nothing found | the push goes on |
-| private values or secrets found | nothing is created or pushed; the repository is held (`check-refused` in `diverged.json`, shown by `cfrg gate status`) and not read again until one of its refs, the pattern list or the licence setting changes |
+| private values or secrets found | nothing is created or pushed; the repository is held (`check-refused` in `diverged.json`, shown by `cfrg gate status`) and not read again until a ref on either side, the pattern list or the licence setting changes |
 | only licence findings | the push goes on and the findings are reported; with `--licence-stops` they hold it like the others |
 | the check cannot run (no pattern list, no `cidx`, a configuration error, a report that does not fit, no answer within 15 minutes, a repository that declares `"lfs": "payload"`, whose payloads nothing reads) | nothing is created or pushed; the next flush tries again |
+| a `diverged.json` record with a word this version does not know (after a rollback) | the repository is held, reason unknown, until a person removes the record |
 | accept entries that match nothing | reported, never a reason to hold |
 
 A judged finding is accepted by an entry in the repository's `.leak-allow` (see `cidx`); an entry that was added is a new commit, so the repository is read again. A newer `cidx` alone does not lift a hold.
 
-Every outcome with a finding, and every check that cannot run, is one event (`cevt`, the event envelope of the letter `chqe`): kind `gate.publish_check`, source `cfrg`, subject the repository, data `repository`, `stopped`, and either the number of findings per part (`private`, `secrets`, `licence`, `stale_allow`) or `error`. No path, ref name or value is in it. A dry run reads and reports but writes no event and holds nothing. Who is alerted belongs to the deployment.
+Every outcome with a finding, and every check that cannot run, is one event (`cevt`, the event envelope of the letter `chqe`): kind `gate.publish_check`, source `cfrg`, subject the repository, data `repository`, `stopped`, and either the number of findings per part (`private`, `secrets`, `licence`, `stale_allow`, and `report_only` if there are findings of kinds that are listed and never hold) or `error`. No path, ref name or value is in it. A dry run reads and reports but writes no event and holds nothing. Who is alerted belongs to the deployment.
 
 | Option of `cfrg gate` | Variable | Meaning |
 |---|---|---|
-| `--pattern-list FILE` | `CFRG_PATTERN_LIST` | the private values, one expression per line; without it nothing public goes out |
+| `--patterns FILE` | `CFRG_PATTERNS` | the private values with their kinds and exceptions (what `cidx check --patterns` reads); without it nothing public goes out |
 | `--check-program PROGRAM` | `CFRG_CHECK_PROGRAM` | the `cidx` program (default: `cidx` on `PATH`) |
 | `--licence-stops` | `CFRG_LICENCE_STOPS` | licence findings hold a push |
 | `--events-file FILE` | `CFRG_EVENTS_FILE` | the events file (default: `events.jsonl` in the state directory) |

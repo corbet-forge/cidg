@@ -20,10 +20,10 @@ pub struct Options {
     /// Environment variable that holds the GitHub write credential (only `flush --execute` and `dispatch --execute` read it).
     #[arg(long, default_value = "CFRG_GITHUB_TOKEN")]
     token_env: String,
-    /// The private values, one expression per line, for the exchange check before a public push. Without it no public
-    /// destination is created or pushed.
-    #[arg(long, env = "CFRG_PATTERN_LIST", value_name = "FILE")]
-    pattern_list: Option<PathBuf>,
+    /// The private values, with their kinds and exceptions (the file `cidx check --patterns` reads), for the exchange check
+    /// before a public push. Without it no public destination is created or pushed.
+    #[arg(long, env = "CFRG_PATTERNS", value_name = "FILE")]
+    patterns: Option<PathBuf>,
     /// The exchange check's program.
     #[arg(
         long,
@@ -171,7 +171,7 @@ pub fn run(options: Options) -> Result<()> {
             &config,
             &publish::Settings {
                 program: options.check_program.clone(),
-                pattern_list: options.pattern_list.clone(),
+                patterns: options.patterns.clone(),
                 licence_stops: options.licence_stops,
                 events: options
                     .events_file
@@ -1218,14 +1218,14 @@ impl Publish<'_> {
         config: &Config,
         name: &str,
         entry: &gate::RepoConfig,
-        local: &BTreeMap<String, String>,
+        (local, destination): (&BTreeMap<String, String>, &BTreeMap<String, String>),
         diverged: &mut BTreeMap<String, Divergence>,
         execute: bool,
     ) -> Result<Verdict> {
         if entry.private {
             return Ok(Verdict::Go(None));
         }
-        let fingerprint = publish::fingerprint(self.settings, local);
+        let fingerprint = publish::fingerprint(self.settings, local, destination);
         let held = diverged.get(name).filter(|d| d.hold == Hold::CheckRefused);
         if let Some(previous) = held.filter(|d| d.fingerprint == fingerprint) {
             return Ok(Verdict::Stop(json!({"repo": name,
@@ -1235,7 +1235,13 @@ impl Publish<'_> {
         let said = if entry.lfs == Lfs::Payload {
             Err("LFS payloads are not read by the check".to_string())
         } else {
-            publish::check(self.settings, &entry.source, local, &config.state_dir)
+            publish::check(
+                self.settings,
+                &entry.source,
+                local,
+                destination,
+                &config.state_dir,
+            )
         };
         let stopped = match &said {
             Ok(counts) => counts.stops(self.settings.licence_stops),
@@ -1319,6 +1325,7 @@ fn flush(
     if execute && diverged.len() != listed {
         gate::save_diverged(&config.state_dir, &diverged)?;
     }
+    let mut unread = gate::load_unread(&config.state_dir)?;
     let publish = Publish {
         settings,
         events: Events::new(&settings.events),
@@ -1340,6 +1347,12 @@ fn flush(
             report.push(json!({"repo": name, "verdict": Deny::UnknownRepo.text()}));
             continue;
         };
+        // a hold this version does not know: a person reads it, nothing is pushed meanwhile
+        if let Some(held) = diverged.get(&name).filter(|d| d.hold == Hold::Unknown) {
+            report.push(json!({"repo": name, "verdict": format!("{}; not pushed, see status", held.hold.text()),
+                               "diverged": held}));
+            continue;
+        }
         let url = format!("{origin}/{name}.git");
         if !entry.source.exists() {
             // The local git copy follows the primary's renames; a fill may list a repository before its copy arrives.
@@ -1430,7 +1443,15 @@ fn flush(
             }
             // nothing is created for what would not be pushed
             if let Verdict::Stop(row) =
-                publish.verdict(config, &name, entry, &local, &mut diverged, execute)?
+                // there is nothing on a destination that does not exist: everything is read
+                publish.verdict(
+                    config,
+                    &name,
+                    entry,
+                    (&local, &BTreeMap::new()),
+                    &mut diverged,
+                    execute,
+                )?
             {
                 report.push(row);
                 continue;
@@ -1473,6 +1494,12 @@ fn flush(
             }
         }
         let destination = remote.clone().unwrap_or_default();
+        // what the destination holds counts as there only if the check could have read it
+        let known_there = if unread.contains(&name) {
+            BTreeMap::new()
+        } else {
+            destination.clone()
+        };
         // Make the destination's objects readable in the source mirror before the plan walks them for foreign identities.
         if let Err(e) = ensure_destination_objects(&entry.source, &read_env, &url, &destination) {
             // Not fatal: the missing object makes the foreign walk answer "foreign", so the repository is held.
@@ -1577,7 +1604,14 @@ fn flush(
             continue;
         }
         // The check belongs here: `local` holds the object ids the push below names.
-        let found = match publish.verdict(config, &name, entry, &local, &mut diverged, execute)? {
+        let found = match publish.verdict(
+            config,
+            &name,
+            entry,
+            (&local, &known_there),
+            &mut diverged,
+            execute,
+        )? {
             Verdict::Stop(row) => {
                 report.push(row);
                 continue;
@@ -1662,6 +1696,10 @@ fn flush(
             format!("{force}{}:{name}", local[name])
         }));
         push_args.extend(plan.prune.iter().map(|branch| format!(":{branch}")));
+        // noted before the push: one that half happens must not leave anything taken as read
+        if entry.private && unread.insert(name.clone()) {
+            gate::save_unread(&config.state_dir, &unread)?;
+        }
         let pushed = Runner::new(
             entry.source.clone(),
             environment.clone(),
@@ -1762,6 +1800,10 @@ fn flush(
         }
         match (pushed, lfs) {
             (Ok(_), Ok(())) => {
+                // all of it has passed the check now
+                if !entry.private && unread.remove(&name) {
+                    gate::save_unread(&config.state_dir, &unread)?;
+                }
                 queue.retain(|q| q.repo != name);
                 let mut row = json!({"repo": name, "verdict": "pushed", "lane": entry.lane, "refs_changed": changed});
                 if let Some(found) = found {
