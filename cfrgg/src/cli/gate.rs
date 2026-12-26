@@ -1600,11 +1600,14 @@ fn flush(
     let mut seen = gate_copies::load_seen(&config.state_dir)?;
     let known = seen.len();
     seen.extend(copies.repos.keys().cloned());
+    // Whether this flush has just read GitHub's lists: only then is a name that is not in them known to be missing.
+    let mut listed_now = false;
     // A fill also looks at what GitHub has: what is missing there needs no push to be queued.
     if let (true, true, Some(token), false) = (execute, create_missing, token.as_deref(), stop) {
         let (read, unlisted) = gate_copies::read(config, &api, token, now());
         not_listed = unlisted;
         copies = read;
+        listed_now = true;
         gate_copies::save_copies(&config.state_dir, &copies)?;
         let added =
             gate_copies::enqueue_missing(config, &copies, &due, &seen, &entries, &mut queue, now());
@@ -1658,6 +1661,52 @@ fn flush(
             report.push(json!({"repo": name, "verdict": "source has no branches yet"}));
             continue;
         }
+        // What is held is not asked about: the follow-up repeats every few minutes with all of it still queued. A wait that
+        // GitHub asked for holds everything; the creation gap and the budgets hold what the lists just read do not show.
+        let lower = name.to_lowercase();
+        let missing = create_missing
+            && listed_now
+            && copies.orgs.contains(&org.to_lowercase())
+            && !copies.repos.contains_key(&lower);
+        let at = now();
+        let pace = config.pace(at);
+        if execute && (missing || pace.wait_until > at) {
+            let world = gate::World {
+                now: at,
+                ledger: &entries,
+                kill_switch_set: config.kill_switch.exists(),
+                pace,
+            };
+            if let Err(deny) = gate::decide(
+                &config.budgets,
+                &world,
+                gate::Lane::Bulk,
+                org,
+                repo,
+                Kind::Create,
+            ) {
+                let verdict = if !missing {
+                    format!("held: {}", deny.text())
+                } else if seen.contains(&lower) {
+                    "was on GitHub and does not answer there: not created again (`cfrg gate create` does it)".into()
+                } else if due.contains(&lower) {
+                    "waits for its rename: nothing is created under the new name".into()
+                } else {
+                    format!("creation held: {}", deny.text())
+                };
+                if !(missing && (seen.contains(&lower) || due.contains(&lower))) {
+                    // One that has failed before is tried again with the next event, not for its own sake.
+                    left |= deny.ends_by_itself() && !failures.contains_key(&name);
+                }
+                report.push(json!({"repo": name, "verdict": verdict}));
+                if deny == Deny::KillSwitch {
+                    break;
+                }
+                continue;
+            }
+        }
+        #[cfg(test)]
+        crate::cli::gate_scripted::asked_destination(&name);
         let remote = Runner::new(
             entry.source.clone(),
             read_env.clone(),
@@ -1690,11 +1739,6 @@ fn flush(
             seen.insert(name.to_lowercase());
         } else if seen.contains(&name.to_lowercase()) {
             report.push(json!({"repo": name, "verdict": "was on GitHub and does not answer there: not created again (`cfrg gate create` does it)"}));
-            continue;
-        } else if create_missing && !on_forge(config, &name) {
-            report.push(
-                json!({"repo": name, "verdict": "listed, but not on the forge: nothing is created"}),
-            );
             continue;
         }
         if remote.is_none() {
@@ -1736,6 +1780,12 @@ fn flush(
                 if deny == Deny::KillSwitch {
                     break;
                 }
+                continue;
+            }
+            if !on_forge(config, &name) {
+                report.push(
+                    json!({"repo": name, "verdict": "listed, but not on the forge: nothing is created"}),
+                );
                 continue;
             }
             // nothing is created for what would not be pushed

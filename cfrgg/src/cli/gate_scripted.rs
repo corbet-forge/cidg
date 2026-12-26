@@ -18,6 +18,7 @@ thread_local! {
     static HTTP: RefCell<Option<Arc<dyn Http>>> = const { RefCell::new(None) };
     static OUT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     static AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DESTINATIONS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The transport installed for this thread, if any.
@@ -28,6 +29,11 @@ pub(crate) fn installed() -> Option<Arc<dyn Http>> {
 /// The flush would have ended the process with [`gate::RUN_AGAIN`].
 pub(crate) fn asked_again() {
     AGAIN.with(|a| a.set(true));
+}
+
+/// The flush reads the destination of `name` (`git ls-remote`, which no scripted transport sees).
+pub(crate) fn asked_destination(name: &str) {
+    DESTINATIONS.with(|d| d.borrow_mut().push(name.to_owned()));
 }
 
 /// Keeps `line` for the test when this thread captures; false when it does not.
@@ -1449,7 +1455,10 @@ fn a_refused_repository_is_not_created() {
     let world = Mirrored::new(false);
     fs::remove_dir_all(world.root.join("dest/o/r.git")).unwrap();
     world.commit(WORD);
-    let github = Github::script(HERE);
+    // the forge has it, so that the check is what keeps it from being created
+    let github = Github::script(&format!(
+        "GET forge 200 {{\"full_name\":\"o/r\",\"private\":false,\"internal\":false}}\n{HERE}"
+    ));
     let row = world.flush(&["flush", "--create", "--execute"]);
     assert_eq!(
         row["verdict"], "held: the exchange check refused it",
@@ -1825,6 +1834,49 @@ fn a_creation_that_only_the_gap_holds_asks_for_another_flush() {
         "{report}"
     );
     assert!(again, "{report}");
+}
+
+#[test]
+fn a_held_run_asks_nothing_about_the_repositories_it_holds() {
+    let names = ["o/a", "o/b", "o/c", "o/d"];
+    let (_dir, root) = copies_setup(
+        &names.map(|name| (name, false)),
+        &[],
+        json!({"budgets": {"create_min_gap_secs": 300, "repo_min_gap_secs": 0}}),
+    );
+    let github = Github::script(&format!(
+        "{}{}POST /orgs/o/repos 201 {{\"id\":1}}\n",
+        public(&names),
+        listing("o", "[]")
+    ));
+    let asked = || DESTINATIONS.with(|d| d.take());
+    let about = |log: &[String], name: &str| log.iter().filter(|l| l.ends_with(name)).count();
+    // one creation: only the repository whose turn it is is asked about
+    asked();
+    let (_report, again) = fill_again(&root);
+    assert!(again);
+    assert_eq!(asked(), ["o/a"]);
+    let first = github.log();
+    for held in &names[1..] {
+        assert_eq!(about(&first, held), 0, "{first:?}");
+    }
+    // the next run, inside the gap: the list of the organisation and nothing else (the new copy is not in it here)
+    let (report, again) = fill_again(&root);
+    assert!(again, "{report}");
+    assert!(asked().is_empty(), "{report}");
+    let second = github.log().split_off(first.len());
+    assert_eq!(
+        second,
+        ["GET https://api.example/orgs/o/repos?type=all&per_page=100&page=1"],
+        "{report}"
+    );
+    // a wait GitHub asked for: nothing at all is asked
+    crate::gate::record_rate_limit(&root.join("paused"), now(), 900, "HTTP 429").unwrap();
+    let before = github.log().len();
+    let (report, again) = fill_again(&root);
+    assert!(again, "{report}");
+    assert!(asked().is_empty(), "{report}");
+    assert_eq!(github.log().len(), before, "{report}");
 }
 
 #[test]
