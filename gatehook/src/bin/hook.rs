@@ -8,7 +8,7 @@ const USAGE: &str = "\
 cidg-hook: the push hook of a paced write gate, one repository per call
 
   cidg-hook --config FILE --state DIR --forge-url URL --token-file FILE
-            [--forge-token-file FILE] [--sync-key-file FILE] [--ca-file FILE] OWNER/REPO
+            [--forge-token-file FILE] [--sync-key-file FILE] [--ca-file FILE] [OWNER/REPO]
 
   --config FILE            the gate configuration (repos.<key>.source), also given to `cfrg gate --config`
   --state DIR              the gate's state: source mirrors in DIR/src/<forge path>.git, the queue in DIR/gate/queue.json
@@ -17,8 +17,9 @@ cidg-hook: the push hook of a paced write gate, one repository per call
   --forge-token-file FILE  a read-only token of the source forge, used when the file is readable
   --sync-key-file FILE     the key of the sync hint (CFRG_SYNC_KEY), used when the file is readable
   --ca-file FILE           the certificate authority file git trusts for the source forge
+  Without OWNER/REPO nothing is enqueued: missing source mirrors of queued repositories are made, then one flush.
   GATE_EXECUTE=1 in the environment makes the flush write (--create --execute); otherwise it is a dry run.
-Exit: the code of `cfrg gate status`; 1 for an empty OWNER/REPO, a failed source refresh or a failed enqueue.";
+Exit: 75 when the flush left work that a wait alone releases (run it again); else the code of `cfrg gate status`; 1 for an empty OWNER/REPO, a failed source refresh or a failed enqueue.";
 
 struct Real;
 
@@ -67,7 +68,7 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let build = || -> Result<(Options, String), String> {
+    let build = || -> Result<(Options, Option<String>), String> {
         let options = Options {
             config: parsed.need("--config")?.to_owned(),
             state: parsed.need("--state")?.trim_end_matches('/').to_owned(),
@@ -78,8 +79,8 @@ fn main() -> ExitCode {
             ca_file: parsed.value("--ca-file").map(Into::into),
             execute: std::env::var("GATE_EXECUTE").as_deref() == Ok("1"),
         };
-        // `${1:?owner/repo}`: a missing argument stops the script as an empty one does
-        let repo = parsed.positional.first().cloned().unwrap_or_default();
+        // no argument: a flush of what is queued; an empty one is refused
+        let repo = parsed.positional.first().cloned();
         Ok((options, repo))
     };
     let (options, repo) = match build() {
@@ -91,7 +92,7 @@ fn main() -> ExitCode {
     };
     let code = run(
         &options,
-        &repo,
+        repo.as_deref(),
         &mut Real,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
