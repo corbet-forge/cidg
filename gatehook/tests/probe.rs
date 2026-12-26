@@ -189,6 +189,25 @@ fn an_unclear_answer_changes_only_its_counter() {
 }
 
 #[test]
+fn an_organisation_that_left_the_list_has_no_series_any_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = table(&[("old", "200", "200"), ("kept", "200", "200")]);
+    std::fs::write(
+        dir.path().join("orgs.json"),
+        r#"{"orgs": {"old": {}, "kept": {}}}"#,
+    )
+    .unwrap();
+    run(&options(dir.path(), "2026-01-01T00:00:00Z"), &ask).unwrap();
+    std::fs::write(dir.path().join("orgs.json"), r#"{"orgs": {"kept": {}}}"#).unwrap();
+    run(&options(dir.path(), "2026-01-02T00:00:00Z"), &ask).unwrap();
+    let metrics = read(&dir.path().join("www"), "metrics");
+    assert!(
+        metrics.contains("{org=\"kept\"}") && !metrics.contains("old"),
+        "{metrics}"
+    );
+}
+
+#[test]
 fn a_missing_expected_is_written_as_null_text_like_jq() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("orgs.json"), r#"{"orgs": {"a": {}}}"#).unwrap();

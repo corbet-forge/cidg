@@ -200,6 +200,8 @@ pub fn run(options: &Options, ask: &dyn Ask) -> Result<()> {
         }
     }
 
+    // An organisation that was renamed or removed keeps its entry in the state but gets no series: nothing observes it any
+    // more, and its last success would age for ever.
     // Metrics for the collector: per organisation 1 flagged / 0 not, whether it is DECLARED flagged, the time of its last
     // clear observation, and the count of unclear answers.
     let flags = read_object(&flags_path)?;
@@ -207,7 +209,7 @@ pub fn run(options: &Options, ask: &dyn Ask) -> Result<()> {
     let mut text = String::new();
     text.push_str("# HELP github_flag_probe_flagged 1 when the GitHub organisation is flagged (site 404, API 200), else 0\n");
     text.push_str("# TYPE github_flag_probe_flagged gauge\n");
-    for (org, entry) in &flags {
+    for (org, entry) in flags.iter().filter(|(org, _)| orgs.contains_key(*org)) {
         let flagged = entry.get("state").and_then(Value::as_str) == Some("flagged");
         text.push_str(&format!(
             "github_flag_probe_flagged{{org=\"{org}\"}} {}\n",
@@ -225,7 +227,7 @@ pub fn run(options: &Options, ask: &dyn Ask) -> Result<()> {
     }
     text.push_str("# HELP github_flag_probe_last_success_timestamp_seconds Unix time of the last clear observation of the organisation\n");
     text.push_str("# TYPE github_flag_probe_last_success_timestamp_seconds gauge\n");
-    for (org, entry) in &flags {
+    for (org, entry) in flags.iter().filter(|(org, _)| orgs.contains_key(*org)) {
         let checked = entry
             .get("checked")
             .map(jq_raw)
@@ -239,7 +241,7 @@ pub fn run(options: &Options, ask: &dyn Ask) -> Result<()> {
     }
     text.push_str("# HELP github_flag_probe_errors_total Unclear answers (neither normal, flagged nor absent) since the state was created\n");
     text.push_str("# TYPE github_flag_probe_errors_total counter\n");
-    for org in flags.keys() {
+    for org in flags.keys().filter(|org| orgs.contains_key(*org)) {
         let count = errors
             .get(org)
             .filter(|v| !matches!(v, Value::Null | Value::Bool(false)))
