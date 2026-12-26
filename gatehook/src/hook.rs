@@ -3,7 +3,8 @@
 //! Order, as before: resolve the gate key of the pushed repository, refresh the forge source mirror (`git fetch`, or the
 //! first `git clone --mirror`), `cfrg gate enqueue`, clone the mirror of every queued repository that has none yet,
 //! ONE `cfrg gate flush` (writing only when `GATE_EXECUTE` is `1`, with `--create --execute`), and `cfrg gate status`.
-//! The exit code is the one of `cfrg gate status`; 1 for an empty repository argument, a failed source refresh or a
+//! The exit code is 75 when the flush answered that (work a wait alone releases) and the status succeeded, else the one of
+//! `cfrg gate status`; 1 for an empty repository argument, a failed source refresh or a
 //! failed enqueue; 0 when the repository is not listed or has no source. No limit and no retry is added here.
 use crate::sh::{cat_substitution, dirname, jq_raw, jq_truthy, strip_prefix, strip_suffix};
 use serde_json::Value;
@@ -11,6 +12,9 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+
+/// `cfrg gate flush` left work that a wait alone releases (`EX_TEMPFAIL`).
+const RUN_AGAIN: i32 = 75;
 
 /// What the caller says about the deployment; nothing of it is built in.
 #[derive(Debug, Clone)]
@@ -139,15 +143,16 @@ fn readable(path: &Path) -> bool {
     std::fs::File::open(path).is_ok() || path.is_dir()
 }
 
-/// Runs the hook for one repository (`owner/repo`) and returns the exit code.
+/// Runs the hook for one repository (`owner/repo`) and returns the exit code. Without one (the caller's start, or its
+/// follow-up to a flush that left work) nothing is enqueued: the queue as it is gets its flush.
 pub fn run(
     options: &Options,
-    repo: &str,
+    repo: Option<&str>,
     exec: &mut dyn Exec,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    if repo.is_empty() {
+    if repo == Some("") {
         let _ = writeln!(err, "cidg-hook: owner/repo is required");
         return 1;
     }
@@ -183,18 +188,7 @@ pub fn run(
             return 1;
         }
     };
-    let Some(key) = resolve_key(&config, repo, state).filter(|k| !k.is_empty()) else {
-        let _ = writeln!(out, "gate: {repo} is not listed, nothing to do");
-        return 0;
-    };
-    let Some(src) = source_of(&config, &key) else {
-        let _ = writeln!(out, "gate: {key} has no source, nothing to do");
-        return 0;
-    };
     let prefix = format!("{state}/src/");
-    let forge_path = strip_suffix(strip_prefix(&src, &prefix), ".git").to_owned();
-    mkdir_p(&dirname(&src), err);
-    let url = format!("{}/{forge_path}.git", options.forge_url);
     let mut auth: Vec<String> = Vec::new();
     if let Some(ca) = &options.ca_file {
         auth.extend(["-c".to_owned(), format!("http.sslCAInfo={}", ca.display())]);
@@ -219,31 +213,56 @@ pub fn run(
         }
     };
 
-    let refresh = if Path::new(&src).is_dir() {
-        git([
-            "-C",
-            src.as_str(),
-            "fetch",
-            "-q",
-            "--prune",
-            "--tags",
-            "origin",
-            "+refs/heads/*:refs/heads/*",
-            "+refs/tags/*:refs/tags/*",
-        ]
-        .map(String::from)
-        .to_vec())
-    } else {
-        git(["clone", "-q", "--mirror", url.as_str(), src.as_str()]
+    // The repository this call is about: its key, its mirror refreshed, then enqueued.
+    let pushed = |repo: &str,
+                  exec: &mut dyn Exec,
+                  out: &mut dyn Write,
+                  err: &mut dyn Write|
+     -> Result<(), i32> {
+        let Some(key) = resolve_key(&config, repo, state).filter(|k| !k.is_empty()) else {
+            let _ = writeln!(out, "gate: {repo} is not listed, nothing to do");
+            return Err(0);
+        };
+        let Some(src) = source_of(&config, &key) else {
+            let _ = writeln!(out, "gate: {key} has no source, nothing to do");
+            return Err(0);
+        };
+        let forge_path = strip_suffix(strip_prefix(&src, &prefix), ".git").to_owned();
+        mkdir_p(&dirname(&src), err);
+        let url = format!("{}/{forge_path}.git", options.forge_url);
+        let refresh = if Path::new(&src).is_dir() {
+            git([
+                "-C",
+                src.as_str(),
+                "fetch",
+                "-q",
+                "--prune",
+                "--tags",
+                "origin",
+                "+refs/heads/*:refs/heads/*",
+                "+refs/tags/*:refs/tags/*",
+            ]
             .map(String::from)
             .to_vec())
+        } else {
+            git(["clone", "-q", "--mirror", url.as_str(), src.as_str()]
+                .map(String::from)
+                .to_vec())
+        };
+        if exec.run(&refresh) != 0 {
+            let _ = writeln!(out, "gate: source refresh failed for {repo}");
+            return Err(1);
+        }
+        if exec.run(&gate(options, &["enqueue", &key], &env)) != 0 {
+            return Err(1);
+        }
+
+        Ok(())
     };
-    if exec.run(&refresh) != 0 {
-        let _ = writeln!(out, "gate: source refresh failed for {repo}");
-        return 1;
-    }
-    if exec.run(&gate(options, &["enqueue", &key], &env)) != 0 {
-        return 1;
+    if let Some(repo) = repo {
+        if let Err(code) = pushed(repo, exec, out, err) {
+            return code;
+        }
     }
 
     // Every queued repository needs its source to flush. One that has none yet is cloned once here; after that its own
@@ -274,10 +293,14 @@ pub fn run(
         }
     }
 
-    if options.execute {
-        exec.run(&gate(options, &["flush", "--create", "--execute"], &env));
+    let flushed = if options.execute {
+        exec.run(&gate(options, &["flush", "--create", "--execute"], &env))
     } else {
-        exec.run(&gate(options, &["flush"], &env));
+        exec.run(&gate(options, &["flush"], &env))
+    };
+    // The flush says that a wait alone releases more work; that goes to the caller unless the status itself failed.
+    match exec.run(&gate(options, &["status"], &env)) {
+        0 if flushed == RUN_AGAIN => RUN_AGAIN,
+        status => status,
     }
-    exec.run(&gate(options, &["status"], &env))
 }

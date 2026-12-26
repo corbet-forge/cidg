@@ -17,11 +17,17 @@ use std::{
 thread_local! {
     static HTTP: RefCell<Option<Arc<dyn Http>>> = const { RefCell::new(None) };
     static OUT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The transport installed for this thread, if any.
 pub(crate) fn installed() -> Option<Arc<dyn Http>> {
     HTTP.with(|h| h.borrow().clone())
+}
+
+/// The flush would have ended the process with [`gate::RUN_AGAIN`].
+pub(crate) fn asked_again() {
+    AGAIN.with(|a| a.set(true));
 }
 
 /// Keeps `line` for the test when this thread captures; false when it does not.
@@ -1354,4 +1360,79 @@ fn a_rename_that_fails_does_not_hold_back_the_ones_behind_it() {
         rows.contains("rename failed") && rows.contains("no GitHub copy under either name"),
         "{report}"
     );
+}
+
+/// [`fill`], and whether the flush asked its caller to run it again.
+fn fill_again(root: &Path) -> (Value, bool) {
+    AGAIN.with(|a| a.set(false));
+    let report = fill(root);
+    let again = AGAIN.with(std::cell::Cell::get);
+    assert_eq!(report["work_left"], again, "{report}");
+    (report, again)
+}
+
+/// Two public repositories without a copy, `gap` seconds apart.
+fn two_to_create(gap: u64, post: &str) -> (tempfile::TempDir, PathBuf, Github) {
+    let (dir, root) = copies_setup(
+        &[("o/a", false), ("o/b", false)],
+        &[],
+        json!({"budgets": {"create_min_gap_secs": gap, "repo_min_gap_secs": 0}}),
+    );
+    let github = Github::script(&format!(
+        "{}{}GET /repos/o/a 404 \nGET /repos/o/b 404 \nPOST /orgs/o/repos {post}\n",
+        public(&["o/a", "o/b"]),
+        listing("o", "[]")
+    ));
+    (dir, root, github)
+}
+
+#[test]
+fn a_creation_that_only_the_gap_holds_asks_for_another_flush() {
+    let (_dir, root, _github) = two_to_create(300, "201 {\"id\":1}");
+    let (report, again) = fill_again(&root);
+    assert!(
+        verdict_of(&report, "o/b").starts_with("creation held"),
+        "{report}"
+    );
+    assert!(again, "{report}");
+}
+
+#[test]
+fn a_failed_creation_and_a_used_up_budget_are_not_work_left() {
+    // the creation fails: it waits for an event, not for the gap
+    let (_dir, root, _github) = two_to_create(0, "403 ");
+    let (report, again) = fill_again(&root);
+    assert_eq!(verdict_of(&report, "o/a"), "creation failed", "{report}");
+    assert!(!again, "{report}");
+    // the day's creations are used up
+    let (_dir, root) = copies_setup(
+        &[("o/a", false)],
+        &[],
+        json!({"budgets": {"new_repos_per_day": 0}}),
+    );
+    let _github = Github::script(&format!(
+        "{}{}GET /repos/o/a 404 \n",
+        public(&["o/a"]),
+        listing("o", "[]")
+    ));
+    gate(&root, &["enqueue", "o/a"]);
+    let (report, again) = fill_again(&root);
+    assert!(
+        verdict_of(&report, "o/a").starts_with("creation held"),
+        "{report}"
+    );
+    assert!(!again, "{report}");
+}
+
+#[test]
+fn a_wait_that_github_asked_for_is_work_left_while_something_is_queued() {
+    let (_dir, root, _github) = two_to_create(0, "201 {\"id\":1}");
+    crate::gate::record_rate_limit(&root.join("paused"), now(), 900, "HTTP 429").unwrap();
+    gate(&root, &["enqueue", "o/a"]);
+    let (report, again) = fill_again(&root);
+    assert!(again, "{report}");
+    // with the kill switch set nothing goes, however long one waits
+    fs::write(root.join("kill"), "").unwrap();
+    let (report, again) = fill_again(&root);
+    assert!(!again, "{report}");
 }

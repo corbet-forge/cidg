@@ -91,7 +91,7 @@ fn world(extra_queue: &[&str]) -> World {
 
 fn go(w: &World, execute: bool, repo: &str, fake: &mut Fake) -> (i32, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(&w.options(execute), repo, fake, &mut out, &mut err);
+    let code = run(&w.options(execute), Some(repo), fake, &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -365,4 +365,33 @@ fn an_unreadable_or_invalid_gate_configuration_fails_the_push_instead_of_passing
         assert_eq!(err.lines().count(), 1, "{what}: {err}");
         assert!(fake.calls.is_empty(), "{what}: no child was started");
     }
+}
+
+#[test]
+fn a_flush_that_leaves_work_is_passed_on_unless_the_status_fails() {
+    for (status, code) in [(0, 75), (3, 3)] {
+        let w = world(&[]);
+        let mut fake = Fake::new();
+        fake.fail = vec![("cfrg", "flush", 75), ("cfrg", "status", status)];
+        assert_eq!(go(&w, true, "example-org/example-app", &mut fake).0, code);
+    }
+}
+
+#[test]
+fn without_a_repository_the_queue_is_flushed_and_nothing_enqueued() {
+    let w = world(&["example-org/queued"]);
+    let mut fake = Fake::new();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&w.options(true), None, &mut fake, &mut out, &mut err);
+    assert_eq!(code, 0);
+    let words: Vec<&str> = fake
+        .calls
+        .iter()
+        .filter_map(|c| {
+            ["fetch", "enqueue", "clone", "flush", "status"]
+                .into_iter()
+                .find(|word| c.args.iter().any(|a| a == word))
+        })
+        .collect();
+    assert_eq!(words, ["clone", "flush", "status"]);
 }
