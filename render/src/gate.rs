@@ -480,6 +480,12 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
     }
     let mut wrapper = Map::new();
     wrapper.insert("orgs".into(), Value::Object(orgs));
+    // What is declared never to be copied, for cfrg's settings check: a missing copy of one is no finding.
+    let mut never_copy: Vec<String> = skip_repositories.iter().cloned().collect();
+    never_copy.sort();
+    if !never_copy.is_empty() {
+        wrapper.insert("never_copy".into(), never_copy.into());
+    }
 
     let dump = pyjson::Dump {
         indent: Some(1),

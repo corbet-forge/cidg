@@ -174,6 +174,14 @@ fn test_a_skipped_repository_leaves_the_set_also_under_its_old_github_key() {
     let rendered = f.render(&forge).unwrap();
     assert_eq!(rendered.repos, ["o/notes"]);
     assert_eq!(rendered.skipped.get("skip_repositories"), Some(&1));
+    let orgs = &rendered
+        .files
+        .iter()
+        .find(|(n, _)| n == "orgs.json")
+        .unwrap()
+        .1;
+    let orgs: serde_json::Value = serde_json::from_str(orgs).unwrap();
+    assert_eq!(orgs["never_copy"], json!(["o/vault"]));
 }
 
 #[test]
