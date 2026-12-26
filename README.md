@@ -24,6 +24,12 @@ CI is declared once, in `.ci/ccid.toml`; the adapters are rendered by `ccid rend
 
 ## Copies on GitHub
 
+Without `--execute` the same command is a preview: one line for every copy it would create (public or private), rename or
+make public, one for each listed repository it would leave alone and why, and a line of totals. It decides with the code
+the executing run decides with and writes nothing. It asks GitHub for the lists of the organisations (one request for
+each 100 repositories) and two for each due rename; under the kill switch, during a wait GitHub asked for and without the
+credential it asks GitHub nothing and uses the lists a fill has read.
+
 An executing fill (`gate flush --create --execute`) lists every organisation that has a listed repository and keeps the
 list in `copies.json` of the state directory. From it:
 

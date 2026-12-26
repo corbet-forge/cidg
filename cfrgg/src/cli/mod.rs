@@ -3,6 +3,7 @@
 pub mod delete;
 pub mod gate;
 pub mod gate_copies;
+pub mod gate_preview;
 #[cfg(test)]
 pub mod gate_scripted;
 pub mod github_rename;

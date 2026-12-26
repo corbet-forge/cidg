@@ -77,6 +77,17 @@ pub(crate) enum Step {
     Refused(&'static str),
 }
 
+/// What GitHub holds under the old and the new name, and so what a rename would do.
+pub(crate) fn look(config: &Config, api: &str, token: &str, name: &str, to: &str) -> Result<Plan> {
+    let (org, old_name) = gate::split(name)?;
+    let read = |repo: &str| {
+        let path = format!("/repos/{org}/{repo}");
+        github(config, org, api, token, "GET", &path, None)
+    };
+    let (old_answer, new_answer) = (read(old_name)?, read(to)?);
+    Ok(classify(&old_answer, &new_answer, org, old_name))
+}
+
 /// One rename, under a state lock the caller holds: reads, gate decision, ledger entry, PATCH. `entries` is the caller's view
 /// of the ledger and gets the new entry, so a later decision in the same run sees it.
 #[allow(clippy::too_many_arguments)]
@@ -118,26 +129,7 @@ pub(crate) fn step(
             waits: !config.kill_switch.exists(),
         });
     }
-    // Reads happen in the dry run as well: a dry run that cannot verify says nothing.
-    let old_answer = github(
-        config,
-        org,
-        api,
-        token,
-        "GET",
-        &format!("/repos/{org}/{old_name}"),
-        None,
-    )?;
-    let new_answer = github(
-        config,
-        org,
-        api,
-        token,
-        "GET",
-        &format!("/repos/{org}/{to}"),
-        None,
-    )?;
-    match classify(&old_answer, &new_answer, org, old_name) {
+    match look(config, api, token, name, to)? {
         Plan::AlreadyRenamed => Ok(Step::Done {
             verdict: "already renamed",
             written: false,

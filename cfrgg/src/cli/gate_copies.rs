@@ -140,7 +140,7 @@ fn list(config: &Config, api: &str, token: &str, org: &str) -> Result<Vec<(Strin
 }
 
 /// Whether the source holds a branch.
-fn has_content(source: &Path) -> bool {
+pub(crate) fn has_content(source: &Path) -> bool {
     let heads = |dir: &Path| fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
     heads(&source.join("refs/heads"))
         || fs::read_to_string(source.join("packed-refs"))
