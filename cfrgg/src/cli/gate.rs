@@ -1,6 +1,7 @@
 //! `cfrg gate`: the GitHub write gate (budgets, queue, coalescing, priority lane, kill switch; see `cfrgg::gate`).
 //! `flush` is a dry run unless `--execute` is given. The write credential is read from the environment variable named by
 //! `--token-env` at the last moment and goes to git through the environment, never through arguments or files.
+use crate::cli::gate_copies;
 use crate::gate::{self, Config, Deny, Divergence, Entry, Hold, Kind, Ledger, Lfs, Queued};
 use cfrgl::{process::Runner, Environment, Result};
 use clap::{Args, Subcommand};
@@ -246,6 +247,7 @@ fn status(config: &Config) -> Result<Value> {
     let hour = now.saturating_sub(gate::HOUR);
     let day = now.saturating_sub(gate::DAY);
     Ok(json!({
+        "copies": crate::cli::gate_copies::status(config, &crate::cli::github_rename::load_done(config)?)?,
         "kill_switch": config.kill_switch.exists(),
         "hold_tags": config.hold_tags,
         // Information only: what the daily probe reads. A flagged organisation takes writes like any other.
@@ -780,6 +782,11 @@ fn create(
     }
     let api = api_base(api)?;
     let _lock = gate::StateLock::acquire(&config.state_dir)?;
+    if crate::cli::github_rename::due_names(config)?.contains(&name.to_lowercase()) {
+        return Err(failure(format!(
+            "{name} is the new name of a rename that is still due; nothing was created"
+        )));
+    }
     let now = now();
     let ledger = Ledger::new(&config.state_dir);
     let entries = ledger.load(now)?;
@@ -1255,6 +1262,103 @@ fn dispatch(
     Ok(())
 }
 
+/// A private copy of a public repository, to be made public.
+struct Publication<'a> {
+    config: &'a Config,
+    api: &'a str,
+    /// `None` in a dry run.
+    token: Option<&'a str>,
+    url: &'a str,
+    read_env: &'a Environment,
+    name: &'a str,
+    entry: &'a gate::RepoConfig,
+}
+
+impl Publication<'_> {
+    /// Makes the copy public when the forge says the source is public and has every ref the copy holds. Returns the
+    /// report row and whether the copy is public now. It counts as a push.
+    fn make(&self, ledger: &Ledger, entries: &mut Vec<Entry>) -> Result<(Value, bool)> {
+        let name = self.name;
+        let (org, repo) = gate::split(name)?;
+        let stays = |why: String| {
+            let verdict = format!("copy stays private: {why}");
+            Ok((json!({"repo": name, "verdict": verdict}), false))
+        };
+        let source = &self.entry.source;
+        if source_private(self.config, source) != Some(false) {
+            return stays("the forge does not say that the source is public".into());
+        }
+        let listed = Runner::new(
+            source.clone(),
+            self.read_env.clone(),
+            Duration::from_secs(120),
+        )?
+        .with_stderr_events()
+        .without_child_stderr()
+        .run(&["git".into(), "ls-remote".into(), self.url.into()], true)?;
+        for line in listed.lines() {
+            let Some((sha, reference)) = line.split_once('\t') else {
+                continue;
+            };
+            let held = Runner::new(source.clone(), git_env(&[]), Duration::from_secs(60))?
+                .with_stderr_events()
+                .without_child_stderr()
+                .run(
+                    &[
+                        "git".into(),
+                        "for-each-ref".into(),
+                        "--count=1".into(),
+                        format!("--contains={sha}"),
+                    ],
+                    true,
+                )
+                .is_ok_and(|refs| !refs.trim().is_empty());
+            if !held {
+                return stays(format!("the forge does not have {reference}"));
+            }
+        }
+        let now = now();
+        let world = gate::World {
+            now,
+            ledger: entries,
+            kill_switch_set: self.config.kill_switch.exists(),
+            pace: self.config.pace(now),
+        };
+        let lane = self.entry.lane;
+        if let Err(deny) = gate::decide(&self.config.budgets, &world, lane, org, repo, Kind::Push) {
+            return stays(deny.text());
+        }
+        let Some(token) = self.token else {
+            return Ok((
+                json!({"repo": name, "verdict": "would make the copy public"}),
+                false,
+            ));
+        };
+        let mutation = Entry {
+            ts: now,
+            kind: Kind::Push,
+            org: org.into(),
+            repo: repo.into(),
+            lane,
+        };
+        ledger.append(&mutation)?;
+        entries.push(mutation);
+        let answer = github(
+            self.config,
+            org,
+            self.api,
+            token,
+            "PATCH",
+            &format!("/repos/{org}/{repo}"),
+            Some(&json!({"private": false})),
+        )?;
+        if answer.status != 200 {
+            return stays(format!("GitHub API HTTP {}", answer.status));
+        }
+        Ok((json!({"repo": name, "verdict": "copy made public"}), true))
+    }
+}
+
 fn flush(
     config: &Config,
     token_env: &str,
@@ -1309,6 +1413,26 @@ fn flush(
         &mut entries,
     )?;
     report.extend(renamed);
+    let due = crate::cli::github_rename::due_names(config)?;
+    let mut failures = gate_copies::load_failures(&config.state_dir)?;
+    let mut copies = gate_copies::load_copies(&config.state_dir)?;
+    let mut order = order;
+    let mut not_listed = Vec::new();
+    // A fill also looks at what GitHub has: what is missing there needs no push to be queued.
+    if let (true, true, Some(token), false) = (execute, create_missing, token.as_deref(), stop) {
+        let (read, unlisted) = gate_copies::read(config, &api, token, now());
+        not_listed = unlisted;
+        copies = read;
+        gate_copies::save_copies(&config.state_dir, &copies)?;
+        let added =
+            gate_copies::enqueue_missing(config, &copies, &due, &entries, &mut queue, now());
+        if !added.is_empty() {
+            gate::save_queue(&config.state_dir, &queue)?;
+        }
+        order = gate::order(config, &queue);
+    }
+    // What failed goes behind everything else, the longest ago first.
+    order.sort_by_key(|q| failures.get(&q.repo).map_or(0, |f| f.at));
     let order = if stop { Vec::new() } else { order };
     for Queued { repo: name, .. } in order {
         let (org, repo) = gate::split(&name)?;
@@ -1365,6 +1489,10 @@ fn flush(
         let default_branch = remote.as_deref().and_then(default_branch);
         let mut remote = remote.map(|t| counted(refs(&t), config.hold_tags, false));
         let mut created = false;
+        if remote.is_none() && due.contains(&name.to_lowercase()) {
+            report.push(json!({"repo": name, "verdict": "waits for its rename: nothing is created under the new name"}));
+            continue;
+        }
         if remote.is_none() {
             // The destination does not exist. Creation is its own budgeted mutation; with --create the fill does it here.
             if !create_missing {
@@ -1432,7 +1560,7 @@ fn flush(
             };
             ledger.append(&creation)?;
             entries.push(creation);
-            let created_repo = create_repository(
+            let created_repo = match create_repository(
                 config,
                 &api,
                 token,
@@ -1440,7 +1568,23 @@ fn flush(
                 repo,
                 entry.private,
                 &entry.description,
-            )?;
+            ) {
+                Ok(created) => created,
+                Err(e) => {
+                    let reason = e.to_string();
+                    report.push(
+                        json!({"repo": name, "verdict": "creation failed", "reason": reason}),
+                    );
+                    failures.insert(name.clone(), gate_copies::Failure { reason, at: now });
+                    gate_copies::save_failures(&config.state_dir, &failures)?;
+                    continue;
+                }
+            };
+            if failures.remove(&name).is_some() {
+                gate_copies::save_failures(&config.state_dir, &failures)?;
+            }
+            copies.repos.insert(name.to_lowercase(), entry.private);
+            gate_copies::save_copies(&config.state_dir, &copies)?;
             created = true;
             remote = Some(BTreeMap::new());
             report.push(json!({"repo": name, "verdict": "created",
@@ -1525,6 +1669,27 @@ fn flush(
         // Whatever held the repository before is gone, except a rejection of this very push.
         if rejected_before.is_none() && diverged.remove(&name).is_some() && execute {
             gate::save_diverged(&config.state_dir, &diverged)?;
+        }
+        // A private copy of a public repository is made public once the copy is in step.
+        let unpublished = !entry.private && copies.repos.get(&name.to_lowercase()) == Some(&true);
+        if plan.is_empty() && unpublished {
+            let asked = Publication {
+                config,
+                api: &api,
+                token: token.as_deref().filter(|_| execute),
+                url: &url,
+                read_env: &read_env,
+                name: &name,
+                entry,
+            };
+            let (row, public) = asked.make(&ledger, &mut entries)?;
+            if public {
+                copies.repos.insert(name.to_lowercase(), false);
+                gate_copies::save_copies(&config.state_dir, &copies)?;
+                queue.retain(|q| q.repo != name);
+            }
+            report.push(row);
+            continue;
         }
         if plan.is_empty() {
             queue.retain(|q| q.repo != name);
@@ -1740,7 +1905,10 @@ fn flush(
         }
         match (pushed, lfs) {
             (Ok(_), Ok(())) => {
-                queue.retain(|q| q.repo != name);
+                // A copy still to be made public stays queued for the next fill.
+                if !unpublished {
+                    queue.retain(|q| q.repo != name);
+                }
                 let mut row = json!({"repo": name, "verdict": "pushed", "lane": entry.lane, "refs_changed": changed});
                 if !plan.prune.is_empty() {
                     row["pruned"] = json!(plan.prune);
@@ -1797,6 +1965,9 @@ fn flush(
     }
     gate::save_queue(&config.state_dir, &queue)?;
     let mut summary = json!({"flush": report, "executed": execute});
+    if !not_listed.is_empty() {
+        summary["copies_not_listed"] = Value::Array(not_listed);
+    }
     if !released.is_empty() {
         summary["legacy_pauses_removed"] = json!(released);
     }
