@@ -725,7 +725,16 @@ pub struct Ledger {
 /// (once: 66 pushes against a day budget of 60 and 18 against an hourly 12). A second caller waits for the first.
 #[derive(Debug)]
 pub struct StateLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+/// Unlock, not only close: a lock lasts as long as any copy of its descriptor, and a program another thread is just
+/// starting holds one until it runs.
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // The close that follows releases it where this fails.
+        let _ = self.file.unlock();
+    }
 }
 
 impl StateLock {
@@ -738,7 +747,7 @@ impl StateLock {
             .write(true)
             .open(state_dir.join("gate.lock"))?;
         file.lock()?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
 
     /// Whether the lock is held by someone right now (a test seam; never blocks).
@@ -748,7 +757,14 @@ impl StateLock {
             .truncate(false)
             .write(true)
             .open(state_dir.join("gate.lock"))?;
-        Ok(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+        match file.try_lock() {
+            Ok(()) => {
+                drop(Self { file });
+                Ok(false)
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(_)) => Ok(false),
+        }
     }
 }
 
@@ -1312,6 +1328,17 @@ mod tests {
         drop(first);
         waiter.join().unwrap().unwrap();
         assert!(!StateLock::is_held(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_although_a_copy_of_its_descriptor_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateLock::acquire(dir.path()).unwrap();
+        // What a child holds between fork and exec.
+        let copy = lock.file.try_clone().unwrap();
+        drop(lock);
+        assert!(!StateLock::is_held(dir.path()).unwrap());
+        drop(copy);
     }
 
     #[test]
