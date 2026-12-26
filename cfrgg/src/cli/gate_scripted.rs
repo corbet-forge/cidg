@@ -60,10 +60,13 @@ impl Http for Scripted {
             headers: request.headers.clone(),
             body: request.body.clone(),
         });
-        let path = request
-            .url
-            .strip_prefix("https://api.example")
-            .unwrap_or(&request.url);
+        let path = request.url.strip_prefix("https://api.example").unwrap_or(
+            if request.url.starts_with("https://forge.example/") {
+                "forge"
+            } else {
+                &request.url
+            },
+        );
         let prefix = format!("{} {path} ", request.method.as_str());
         let line = self
             .script
@@ -233,7 +236,8 @@ fn setup(repos: Value) -> (tempfile::TempDir, PathBuf) {
             "repos": repos,
             "state_dir": root.join("state"),
             "paused_dir": root.join("paused"),
-            "kill_switch": root.join("kill")
+            "kill_switch": root.join("kill"),
+            "forge": {"url": "https://forge.example"}
         })
         .to_string(),
     )
@@ -599,6 +603,7 @@ fn setup_renames(root: &Path, rows: Value) {
             "paused_dir": root.join("paused"),
             "kill_switch": root.join("kill"),
             "renames": rows,
+            "forge": {"url": "https://forge.example"},
             "notice_url": "https://notice.example/topic"
         })
         .to_string(),
@@ -822,7 +827,9 @@ fn a_relay_head_on_the_copy_survives_the_flush_and_each_arriving_tag_is_hinted()
     );
 
     // The scripted bridge answers 202 and records the request it was given.
-    let bridge = Github::script("POST https://bridge.test/hooks/sync 202 \n");
+    let bridge = Github::script(
+        "POST https://bridge.test/hooks/sync 202 \nGET forge 200 {\"private\":false,\"internal\":false}\nGET /repos/o/r 200 {\"private\":false}\n",
+    );
     fs::write(
         root.join("cfg.json"),
         json!({
@@ -831,7 +838,8 @@ fn a_relay_head_on_the_copy_survives_the_flush_and_each_arriving_tag_is_hinted()
             "paused_dir": root.join("paused"),
             "kill_switch": root.join("kill"),
             "quiet_fill": false,
-            "sync_hint": {"url": "https://bridge.test/hooks/sync", "key_env": HINT_KEY_ENV}
+            "sync_hint": {"url": "https://bridge.test/hooks/sync", "key_env": HINT_KEY_ENV},
+            "forge": {"url": "https://forge.example"}
         })
         .to_string(),
     )
@@ -881,7 +889,11 @@ fn a_relay_head_on_the_copy_survives_the_flush_and_each_arriving_tag_is_hinted()
     );
 
     // The hint is the bridge's interface: the body names repository and tag, the signature is its HMAC with the key.
-    let seen = bridge.seen();
+    let seen: Vec<Seen> = bridge
+        .seen()
+        .into_iter()
+        .filter(|s| s.line.starts_with("POST "))
+        .collect();
     assert_eq!(seen.len(), 1, "one tag arrived, one hint");
     assert_eq!(seen[0].line, "POST https://bridge.test/hooks/sync");
     let body = String::from_utf8(seen[0].body.clone().unwrap()).unwrap();
@@ -902,5 +914,188 @@ fn a_relay_head_on_the_copy_survives_the_flush_and_each_arriving_tag_is_hinted()
     flush(&["enqueue", "o/r"]);
     let again = flush(&["flush", "--execute"]);
     assert_eq!(again["flush"][0]["verdict"], "in sync, dequeued", "{again}");
-    assert_eq!(bridge.log().len(), 1, "no second hint");
+    assert_eq!(
+        bridge
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("POST "))
+            .count(),
+        1,
+        "no second hint"
+    );
+}
+
+// ---- visibility: a private source never reaches a copy that is not private ----
+
+/// A work tree, the gate's source of `o/r` and its destination on disk.
+struct Mirrored {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Mirrored {
+    fn new() -> Self {
+        token();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir_all(root.join("dest/o")).unwrap();
+        git(&root, &["init", "-q", "--bare", "-b", "main", "src.git"]);
+        git(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", "dest/o/r.git"],
+        );
+        git(&root, &["init", "-q", "-b", "main", "work"]);
+        fs::write(
+            root.join("cfg.json"),
+            json!({
+                "repos": {"o/r": {"lane": "bulk", "source": root.join("src.git")}},
+                "budgets": {"repo_min_gap_secs": 0},
+                "state_dir": root.join("state"),
+                "paused_dir": root.join("paused"),
+                "kill_switch": root.join("kill"),
+                "quiet_fill": false,
+                "forge": {"url": "https://forge.example"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Self { _dir: dir, root }
+    }
+
+    /// A commit on the source's main; returns its id.
+    fn commit(&self, message: &str) -> String {
+        let work = self.root.join("work");
+        git(&work, &["commit", "-q", "--allow-empty", "-m", message]);
+        git(&work, &["push", "-q", "../src.git", "HEAD:refs/heads/main"]);
+        git(&work, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    /// The destination's main, empty when nothing arrived.
+    fn pushed(&self) -> String {
+        git(
+            &self.root,
+            &[
+                "-C",
+                "dest/o/r.git",
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads/main",
+            ],
+        )
+        .trim()
+        .to_string()
+    }
+
+    fn flush(&self) -> Value {
+        let origin = format!("file://{}", self.root.join("dest").display());
+        let at = |args: &[&str]| {
+            let out = gate_at(&self.root, true, Some(&origin), args);
+            assert!(out.success(), "{}", out.stderr());
+            out.json()
+        };
+        at(&["enqueue", "o/r"]);
+        at(&["flush", "--execute"])["flush"][0].clone()
+    }
+}
+
+fn answering(forge: &str, github: &str) -> Github {
+    Github::script(&format!("GET forge {forge}\nGET /repos/o/r {github}\n"))
+}
+
+#[test]
+fn a_private_source_is_pushed_only_to_a_private_copy() {
+    // (the forge says, GitHub says, pushed)
+    for (source, github, pushed) in [
+        (
+            "200 {\"private\":true,\"internal\":false}",
+            "200 {\"private\":true}",
+            true,
+        ),
+        (
+            "200 {\"private\":true,\"internal\":false}",
+            "200 {\"private\":false}",
+            false,
+        ),
+        ("200 {\"private\":true}", "502 {}", false),
+        (
+            "200 {\"private\":false,\"internal\":false}",
+            "200 {\"private\":false}",
+            true,
+        ),
+        ("404 {}", "200 {\"private\":false}", false),
+        ("404 {}", "200 {\"private\":true}", true),
+        (
+            "200 {\"private\":false,\"internal\":true}",
+            "200 {\"private\":false}",
+            false,
+        ),
+        ("200 {\"private\":false}", "200 {\"private\":false}", false),
+    ] {
+        let world = Mirrored::new();
+        let tip = world.commit("one");
+        let api = answering(source, github);
+        let row = world.flush();
+        // the copy is read only for a source that is not proven public: no request more for every other push
+        assert_eq!(
+            api.log()
+                .iter()
+                .any(|line| line.ends_with("/repos/o/r") && line.contains("api.example")),
+            source != "200 {\"private\":false,\"internal\":false}",
+            "{source} {github} {:?}",
+            api.log()
+        );
+        assert_eq!(
+            row["verdict"] == "pushed",
+            pushed,
+            "{source} {github} {row}"
+        );
+        assert_eq!(world.pushed() == tip, pushed, "{source} {github}");
+    }
+}
+
+#[test]
+fn a_private_source_is_not_created_as_a_public_repository() {
+    let world = Mirrored::new();
+    let origin = format!("file://{}", world.root.join("dest").display());
+    let api = Github::script(
+        "GET forge 200 {\"private\":true,\"internal\":false}\nGET /repos/o/r 404 {}\n",
+    );
+    let out = gate_at(
+        &world.root,
+        true,
+        Some(&origin),
+        &["create", "o/r", "--execute"],
+    );
+    assert!(!out.success(), "{}", out.stdout);
+    assert!(out.stdout.contains("nothing is created"), "{}", out.stdout);
+    assert!(
+        !api.log().iter().any(|line| line.starts_with("POST ")),
+        "{:?}",
+        api.log()
+    );
+}
+
+/// The top-level keys of the configuration the deployed gate reads, plus the `forge` block.
+#[test]
+fn todays_configuration_with_the_forge_block_loads_and_without_it_an_executing_gate_refuses_at_start(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut config = json!({
+        "budgets": {}, "diverged": "force-ours", "hold_tags": false, "own_identities": [], "quiet_fill": true,
+        "kill_switch": root.join("kill"), "paused_dir": root.join("paused"), "state_dir": root.join("state"),
+        "repos": {"o/r": {"description": "d", "lane": "bulk", "private": false, "source": root.join("src.git")}},
+        "sync_hint": {"ca_file": "/ca/ca.crt", "key_env": "CFRG_SYNC_KEY", "url": "https://bridge.test/hooks/sync"},
+        "forge": {"url": "https://forge.example", "ca_file": "/ca/ca.crt"}
+    });
+    fs::write(root.join("cfg.json"), config.to_string()).unwrap();
+    crate::gate::Config::load(&root.join("cfg.json")).unwrap();
+    config.as_object_mut().unwrap().remove("forge");
+    fs::write(root.join("cfg.json"), config.to_string()).unwrap();
+    let out = gate_with(root, true, &["flush", "--execute"]);
+    assert!(
+        out.stderr().contains("no `forge` block"),
+        "{}",
+        out.stderr()
+    );
 }

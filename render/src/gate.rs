@@ -456,6 +456,9 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
     }
     // a tag the gate pushes to a copy is told to the bridge's own receiver, which then syncs the release (an event, no timer)
     config.insert("sync_hint".into(), settings.sync_hint.clone());
+    if let Some(forge) = &settings.forge {
+        config.insert("forge".into(), forge.clone());
+    }
 
     let owners: std::collections::BTreeSet<String> = repos
         .keys()

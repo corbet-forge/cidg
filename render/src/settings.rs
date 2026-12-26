@@ -26,6 +26,8 @@ pub struct Settings {
     pub forge_hosts: Vec<String>,
     pub source_prefix: String,
     pub sync_hint: Value,
+    /// Where the gate asks whether a source is private; copied into its configuration as it is.
+    pub forge: Option<Value>,
     pub placement_expr: String,
     pub catalog: String,
     pub forge_state: String,
@@ -99,6 +101,7 @@ impl Settings {
                 .get("sync_hint")
                 .cloned()
                 .ok_or("settings: `sync_hint` is missing")?,
+            forge: root.get("forge").cloned(),
             placement_expr: text(root, "placement_expr", "placement_expr")?,
             catalog: text(infra, "catalog", "infra.catalog")?,
             forge_state: text(infra, "forge_state", "infra.forge_state")?,
