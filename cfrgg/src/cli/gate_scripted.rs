@@ -1984,3 +1984,89 @@ fn a_copy_that_was_there_and_is_gone_is_not_created_again_by_itself() {
     assert!(out.success(), "{}", out.stderr());
     assert_eq!(writes(&github), ["POST https://api.example/orgs/o/repos"]);
 }
+
+/// Every file below `dir` with its bytes.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.push((path.clone(), fs::read(&path).unwrap()));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn a_dry_fill_previews_every_creation_and_publication_and_writes_nothing() {
+    let names = [
+        "o/a", "o/b", "o/c", "o/gone", "o/empty", "o/shown", "o/kept",
+    ];
+    let (_dir, root) = copies_setup(
+        &names.map(|name| (name, name == "o/b")),
+        &["o/empty"],
+        json!({"budgets": {"create_min_gap_secs": 300, "repo_min_gap_secs": 0}}),
+    );
+    fs::create_dir_all(root.join("state")).unwrap();
+    fs::write(root.join("state/seen.json"), "[\"o/gone\"]").unwrap();
+    let forge = public(&["o/a", "o/c", "o/shown"])
+        + "GET https://forge.test/api/v1/repos/o/b 200 {\"full_name\":\"o/b\",\"private\":true,\"internal\":false}\n";
+    let held = r#"[{"name":"shown","private":true},{"name":"kept","private":false}]"#;
+    let github = Github::script(&format!("{forge}{}", listing("o", held)));
+    let origin = format!("file://{}", root.join("dest").display());
+    let preview = |root: &Path| {
+        let out = gate_at(root, true, Some(&origin), &["flush", "--create"]);
+        assert!(out.success(), "{}", out.stderr());
+        out.stdout
+    };
+    let before = files(&root.join("state"));
+    let said = preview(&root);
+    for line in [
+        "would create o/a public",
+        "would create o/b private",
+        "would create o/c public",
+        "would do nothing: o/gone: was on GitHub",
+        "would do nothing: o/empty: source has no branches",
+        "would do nothing: o/shown: copy stays private",
+        "would create 2 public and 1 private, rename 0, make public 0; nothing for 3; 1 in place",
+        "1 GitHub API requests",
+    ] {
+        assert!(said.contains(line), "{line}\n{said}");
+    }
+    assert_eq!(files(&root.join("state")), before);
+    assert!(writes(&github).is_empty(), "{:?}", github.log());
+    let listed: Vec<String> = github
+        .log()
+        .into_iter()
+        .filter(|l| l.contains("api.example"))
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    // under the kill switch every line is still there, from the lists a fill has read, and GitHub is not asked
+    fs::write(
+        root.join("state/copies.json"),
+        r#"{"read_at":7,"orgs":["o"],"repos":{"o/kept":false}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("kill"), "").unwrap();
+    let before = files(&root.join("state"));
+    let asked = github.log().len();
+    let said = preview(&root);
+    for line in [
+        "would create o/a public",
+        "would create o/c public",
+        "lists as read at 7",
+    ] {
+        assert!(said.contains(line), "{line}\n{said}");
+    }
+    assert_eq!(files(&root.join("state")), before);
+    assert!(
+        github.log()[asked..]
+            .iter()
+            .all(|l| l.contains("forge.test")),
+        "{:?}",
+        github.log()
+    );
+}

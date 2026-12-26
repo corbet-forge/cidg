@@ -68,7 +68,8 @@ enum Action {
         #[arg(long)]
         execute: bool,
     },
-    /// Push the newest state of every queued repository that the budgets allow. A dry run without --execute.
+    /// Push the newest state of every queued repository that the budgets allow. A dry run without --execute; with --create
+    /// the dry run previews every creation, rename and publication.
     Flush {
         /// Create a listed destination that does not exist yet (visibility and description from the configuration), under the
         /// creation budgets, and fill it in the same run. Without it a missing destination is only reported.
@@ -142,6 +143,7 @@ pub fn run(options: Options) -> Result<()> {
         && matches!(
             options.action,
             Action::Flush { execute: true, .. }
+                | Action::Flush { create: true, .. }
                 | Action::Create {
                     execute: true,
                     private: false,
@@ -313,7 +315,7 @@ fn status(config: &Config) -> Result<Value> {
     }))
 }
 
-fn git_env(extra: &[(&str, String)]) -> Environment {
+pub(crate) fn git_env(extra: &[(&str, String)]) -> Environment {
     let mut environment: Environment = std::env::vars_os().collect();
     environment.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
     for (k, v) in extra {
@@ -323,7 +325,7 @@ fn git_env(extra: &[(&str, String)]) -> Environment {
 }
 
 /// Git environment that authenticates HTTPS GitHub operations through an extra header, so the credential never enters argv or a file.
-fn auth_environment(token: &str) -> Environment {
+pub(crate) fn auth_environment(token: &str) -> Environment {
     let header = format!(
         "AUTHORIZATION: basic {}",
         base64(format!("x-access-token:{token}").as_bytes())
@@ -776,7 +778,7 @@ fn forge_repository(config: &Config, name: &str, token: Option<&str>) -> Option<
 }
 
 /// What the forge says about the repository the mirror `source` (`.../<owner>/<name>.git`) is a copy of.
-fn source_private(config: &Config, source: &Path) -> Option<bool> {
+pub(crate) fn source_private(config: &Config, source: &Path) -> Option<bool> {
     let name = source.file_name()?.to_str()?.strip_suffix(".git")?;
     let owner = source.parent()?.file_name()?.to_str()?;
     let (status, body) = forge_repository(config, &format!("{owner}/{name}"), None)?;
@@ -822,6 +824,27 @@ fn visibility_refusal(
         return Ok(None);
     }
     Ok(cfrgf::visibility::refusal(source, target))
+}
+
+/// Why a fill does not create the copy of the listed `name`, or `None`: the flush and its preview decide here.
+pub(crate) fn creation_refusal(
+    config: &Config,
+    api: &str,
+    token: &str,
+    name: &str,
+    entry: &gate::RepoConfig,
+) -> Result<Option<String>> {
+    if !on_forge(config, name) {
+        return Ok(Some(
+            "listed, but not on the forge: nothing is created".into(),
+        ));
+    }
+    let (org, repo) = gate::split(name)?;
+    let planned = Some(entry.private);
+    Ok(
+        visibility_refusal(config, api, token, (org, repo), &entry.source, planned)?
+            .map(|why| format!("refused: {why}; nothing is created")),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1417,30 +1440,29 @@ impl Publish<'_> {
 }
 
 /// A private copy of a public repository, to be made public.
-struct Publication<'a> {
-    config: &'a Config,
-    api: &'a str,
+pub(crate) struct Publication<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) api: &'a str,
     /// `None` in a dry run.
-    token: Option<&'a str>,
-    url: &'a str,
-    read_env: &'a Environment,
-    name: &'a str,
-    entry: &'a gate::RepoConfig,
+    pub(crate) token: Option<&'a str>,
+    pub(crate) url: &'a str,
+    pub(crate) read_env: &'a Environment,
+    pub(crate) name: &'a str,
+    pub(crate) entry: &'a gate::RepoConfig,
 }
 
 impl Publication<'_> {
-    /// Makes the copy public when the forge says the source is public and has every ref the copy holds. Returns the
-    /// report row and whether the copy is public now. It counts as a push.
-    fn make(&self, ledger: &Ledger, entries: &mut Vec<Entry>) -> Result<(Value, bool, bool)> {
-        let name = self.name;
-        let (org, repo) = gate::split(name)?;
-        let stays = |why: String| {
-            let verdict = format!("copy stays private: {why}");
-            Ok((json!({"repo": name, "verdict": verdict}), false, false))
-        };
+    /// Why the copy cannot be made public: the forge does not say that the source is public, or (with `compare`, which
+    /// reads the copy) lacks a ref the copy holds.
+    pub(crate) fn held_back(&self, compare: bool) -> Result<Option<String>> {
         let source = &self.entry.source;
         if source_private(self.config, source) != Some(false) {
-            return stays("the forge does not say that the source is public".into());
+            return Ok(Some(
+                "the forge does not say that the source is public".into(),
+            ));
+        }
+        if !compare {
+            return Ok(None);
         }
         let listed = Runner::new(
             source.clone(),
@@ -1468,8 +1490,23 @@ impl Publication<'_> {
                 )
                 .is_ok_and(|refs| !refs.trim().is_empty());
             if !held {
-                return stays(format!("the forge does not have {reference}"));
+                return Ok(Some(format!("the forge does not have {reference}")));
             }
+        }
+        Ok(None)
+    }
+
+    /// Makes the copy public when the forge says the source is public and has every ref the copy holds. Returns the
+    /// report row and whether the copy is public now. It counts as a push.
+    fn make(&self, ledger: &Ledger, entries: &mut Vec<Entry>) -> Result<(Value, bool, bool)> {
+        let name = self.name;
+        let (org, repo) = gate::split(name)?;
+        let stays = |why: String| {
+            let verdict = format!("copy stays private: {why}");
+            Ok((json!({"repo": name, "verdict": verdict}), false, false))
+        };
+        if let Some(why) = self.held_back(true)? {
+            return stays(why);
         }
         let now = now();
         let world = gate::World {
@@ -1529,6 +1566,11 @@ fn flush(
     create_missing: bool,
 ) -> Result<bool> {
     let api = api_base(api)?;
+    // A dry fill is a preview of everything the fill would decide; it writes nothing, so it takes no lock either.
+    if create_missing && !execute {
+        crate::cli::gate_preview::preview(config, token_env, &api, origin)?;
+        return Ok(false);
+    }
     let _lock = gate::StateLock::acquire(&config.state_dir)?;
     let ledger = Ledger::new(&config.state_dir);
     let mut entries = ledger.load(now())?;
@@ -1782,10 +1824,9 @@ fn flush(
                 }
                 continue;
             }
-            if !on_forge(config, &name) {
-                report.push(
-                    json!({"repo": name, "verdict": "listed, but not on the forge: nothing is created"}),
-                );
+            let token = token.as_deref().unwrap_or_default();
+            if let Some(why) = creation_refusal(config, &api, token, &name, entry)? {
+                report.push(json!({"repo": name, "verdict": why}));
                 continue;
             }
             // nothing is created for what would not be pushed
@@ -1801,24 +1842,6 @@ fn flush(
                 )?
             {
                 report.push(row);
-                continue;
-            }
-            if !execute {
-                report.push(json!({"repo": name, "verdict": "would create and fill", "private": entry.private}));
-                continue;
-            }
-            let token = token.as_deref().unwrap_or_default();
-            if let Some(why) = visibility_refusal(
-                config,
-                &api,
-                token,
-                (org, repo),
-                &entry.source,
-                Some(entry.private),
-            )? {
-                report.push(
-                    json!({"repo": name, "verdict": format!("refused: {why}; nothing is created")}),
-                );
                 continue;
             }
             // Count first: a crash between this line and the POST can only over-count.
