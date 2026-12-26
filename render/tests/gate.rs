@@ -372,6 +372,8 @@ fn the_files_have_pythons_format_sorted_keys_indent_one_and_ascii() {
     );
     assert!(text.starts_with("{\n \"budgets\": {\n  \"alpha\": 1,\n  \"new_repos_per_day_by_org\": {\n   \"aa\": 1,\n   \"zz\": 2\n  },\n  \"pushes_per_day\": 600\n },\n \"diverged\": \"hold\","), "{text}");
     assert!(text.contains("\"kill_switch\": \"/state/kill\"") && !text.contains("\"renames\""));
+    // the gate is told where to ask whether a source is private
+    assert!(text.contains("\"forge\": {\n  \"ca_file\": \"/ca/ca.crt\",\n  \"url\": \"https://forge.example.test\"\n }"));
     assert!(text.contains("\"sync_hint\": {\n  \"ca_file\": \"/ca/ca.crt\",\n  \"key_env\": \"SYNC_KEY\",\n  \"url\": \"https://bridge.example.test/hooks/sync\"\n }"));
     assert!(text.ends_with("}\n"));
 }

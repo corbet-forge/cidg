@@ -226,6 +226,21 @@ pub struct Config {
     /// log only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_url: Option<String>,
+    /// Where the forge says whether a source is private. Absent, or an answer that does not say: the source counts as unread,
+    /// and nothing is written to a copy that is not private (`cfrgf::visibility`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<Forge>,
+}
+
+/// The forge the sources come from. It is asked without a credential: a public repository answers, a private one does not.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Forge {
+    /// The `https://` base address.
+    pub url: String,
+    /// Trust only these certificates (the system's otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
 }
 
 /// One GitHub copy to rename: `from` and `to` are `org/repo` in the same organisation; `batch` groups the rows whose end is
@@ -1442,6 +1457,7 @@ mod tests {
             sync_hint: None,
             renames: Vec::new(),
             notice_url: None,
+            forge: None,
         };
         let mut queue = Vec::new();
         enqueue(&mut queue, "o/bulk-new", 30);
@@ -2171,6 +2187,7 @@ mod tests {
             sync_hint: None,
             renames: Vec::new(),
             notice_url: None,
+            forge: None,
         };
         assert_eq!(config.pace(NOW), Pace::default());
         config.record_rate_limit(NOW, 120, "HTTP 403").unwrap();

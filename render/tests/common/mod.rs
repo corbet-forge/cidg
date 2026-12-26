@@ -14,6 +14,7 @@ pub const SETTINGS: &str = r#"{
   "archive_owners": ["archive-org"],
   "forge_hosts": ["git.example.test"],
   "source_prefix": "/state/src/",
+  "forge": {"url": "https://forge.example.test", "ca_file": "/ca/ca.crt"},
   "sync_hint": {"url": "https://bridge.example.test/hooks/sync", "key_env": "SYNC_KEY", "ca_file": "/ca/ca.crt"},
   "placement_expr": "EXPR",
   "infra": {"catalog": "configs/catalog.json", "forge_state": "configs/state.json", "renames_dir": "configs/renames",

@@ -136,6 +136,22 @@ pub(crate) fn now() -> u64 {
 
 pub fn run(options: Options) -> Result<()> {
     let config = Config::load(&options.config)?;
+    // Said once at the start, not as a refusal of push after push: without `forge` no source can be seen to be public.
+    if config.forge.is_none()
+        && matches!(
+            options.action,
+            Action::Flush { execute: true, .. }
+                | Action::Create {
+                    execute: true,
+                    private: false,
+                    ..
+                }
+        )
+    {
+        return Err(failure(
+            "the gate configuration has no `forge` block (url, ca_file): whether a source is private cannot be asked, so nothing is pushed or created",
+        ));
+    }
     match options.action {
         Action::Status => say!("{}", status(&config)?),
         Action::Enqueue { repositories } => {
@@ -708,6 +724,67 @@ pub(crate) fn github(
     Ok(answer)
 }
 
+/// What the forge says about the repository the mirror `source` (`.../<owner>/<name>.git`) is a copy of.
+fn source_private(config: &Config, source: &Path) -> Option<bool> {
+    let forge = config.forge.as_ref()?;
+    let name = source.file_name()?.to_str()?.strip_suffix(".git")?;
+    let owner = source.parent()?.file_name()?.to_str()?;
+    let url = format!(
+        "{}/api/v1/repos/{owner}/{name}",
+        forge.url.trim_end_matches('/')
+    );
+    let mut wire = settings();
+    if let Some(file) = &forge.ca_file {
+        wire.roots = cidf::http::Roots::only_pem(&std::fs::read(file).ok()?).ok()?;
+    }
+    let request =
+        cidf::http::Request::new(cidf::http::Method::Get, url).header("Accept", "application/json");
+    let answer = transport(wire).send(&request).ok()?;
+    let body: Value = serde_json::from_slice(&answer.body).ok()?;
+    (answer.status == 200)
+        .then(|| cfrgf::visibility::source_private_in(&body))
+        .flatten()
+}
+
+/// Why nothing may be written to the GitHub copy `org/repo`, or `None` (`cfrgf::visibility`). The copy is read, unless
+/// `planned` says what it is about to be created as; the forge is asked only when the copy is not known to be private.
+fn visibility_refusal(
+    config: &Config,
+    api: &str,
+    token: &str,
+    (org, repo): (&str, &str),
+    source: &Path,
+    planned: Option<bool>,
+) -> Result<Option<&'static str>> {
+    // A source proven public may go anywhere: GitHub is read only for one that is not.
+    let source = source_private(config, source);
+    if source == Some(false) {
+        return Ok(None);
+    }
+    let target = match planned {
+        Some(private) => Some(private),
+        None => {
+            let answer = github(
+                config,
+                org,
+                api,
+                token,
+                "GET",
+                &format!("/repos/{org}/{repo}"),
+                None,
+            )?;
+            serde_json::from_slice::<Value>(&answer.body)
+                .ok()
+                .filter(|_| answer.status == 200)
+                .and_then(|body| cfrgf::visibility::private_in(&body))
+        }
+    };
+    if target == Some(true) {
+        return Ok(None);
+    }
+    Ok(cfrgf::visibility::refusal(source, target))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create(
     config: &Config,
@@ -783,6 +860,16 @@ fn create(
             "GitHub API HTTP {} reading the destination",
             existing.status
         )));
+    }
+    // Without `--private` this would make a public repository of whatever the source is.
+    let source = &config.repos[name].source;
+    if let Some(why) = visibility_refusal(config, &api, &token, (org, repo), source, Some(private))?
+    {
+        say!(
+            "{}",
+            json!({"repo": name, "verdict": format!("refused: {why}; nothing is created")})
+        );
+        return Err(failure(why));
     }
     // Count first: a crash between this line and the call can only over-count.
     ledger.append(&Entry {
@@ -1473,6 +1560,19 @@ fn flush(
                 continue;
             }
             let token = token.as_deref().unwrap_or_default();
+            if let Some(why) = visibility_refusal(
+                config,
+                &api,
+                token,
+                (org, repo),
+                &entry.source,
+                Some(entry.private),
+            )? {
+                report.push(
+                    json!({"repo": name, "verdict": format!("refused: {why}; nothing is created")}),
+                );
+                continue;
+            }
             // Count first: a crash between this line and the POST can only over-count.
             let creation = Entry {
                 ts: now,
@@ -1648,6 +1748,20 @@ fn flush(
         let token = token
             .as_deref()
             .ok_or_else(|| failure("an executing flush needs the credential"))?;
+        // A private source never reaches a copy that is not private; the entry stays queued until that changes.
+        if let Some(why) = visibility_refusal(
+            config,
+            &api,
+            token,
+            (org, repo),
+            &entry.source,
+            created.then_some(entry.private),
+        )? {
+            report.push(
+                json!({"repo": name, "verdict": format!("refused: {why}; nothing is written")}),
+            );
+            continue;
+        }
         // Count first: a crash between this line and the push can only over-count.
         let mut mutations = vec![Entry {
             ts: now,
