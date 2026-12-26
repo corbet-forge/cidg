@@ -53,3 +53,18 @@ The check covers content, not the description a new destination gets from the ga
 One program, `cidg` (tag `v<version>`, the workspace's version), releases all three binaries, `cidg-hook`, `cidg-flag-probe` and `cidg-render`, as static Linux x86_64 artifacts under their own names in a forge release of this repository.
 
 CI is declared once, in `.ci/ccid.toml`; the adapters are rendered by `ccid render`.
+
+## Copies on GitHub
+
+An executing fill (`gate flush --create --execute`) lists every organisation that has a listed repository and keeps the
+list in `copies.json` of the state directory. From it:
+
+- a listed repository with no copy is queued without a push, as many as today's creation budgets allow;
+- a private copy of a public repository is made public, when the forge has every ref the copy holds and the exchange
+  check, reading everything, passes (it counts as a push);
+- `gate status` says under `copies` which repositories have a copy, which only one under an old name, which none, which
+  failed and why, and which are in an organisation that could not be listed.
+
+Nothing is created under a name that a rename is still to give. A creation that fails is recorded in `failed.json`, the
+fill goes on, and the repository is tried again after everything else. One flush renames as many repositories as the
+creation gap (`create_min_gap_secs`) allows, which with a gap is one.

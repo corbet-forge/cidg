@@ -929,12 +929,13 @@ fn a_relay_head_on_the_copy_survives_the_flush_and_each_arriving_tag_is_hinted()
 // ---- visibility: a private source never reaches a copy that is not private ----
 
 /// A work tree, the gate's source of `o/r` and its destination on disk.
-struct Mirrored {
+struct Sourced {
     _dir: tempfile::TempDir,
     root: PathBuf,
+    check: Checked,
 }
 
-impl Mirrored {
+impl Sourced {
     fn new() -> Self {
         token();
         let dir = tempfile::tempdir().unwrap();
@@ -960,7 +961,12 @@ impl Mirrored {
             .to_string(),
         )
         .unwrap();
-        Self { _dir: dir, root }
+        let check = Checked::new(&root);
+        Self {
+            _dir: dir,
+            root,
+            check,
+        }
     }
 
     /// A commit on the source's main; returns its id.
@@ -995,7 +1001,7 @@ impl Mirrored {
             out.json()
         };
         at(&["enqueue", "o/r"]);
-        at(&["flush", "--execute"])["flush"][0].clone()
+        at(&self.check.with(&["flush", "--execute"]))["flush"][0].clone()
     }
 }
 
@@ -1032,7 +1038,7 @@ fn a_private_source_is_pushed_only_to_a_private_copy() {
         ),
         ("200 {\"private\":false}", "200 {\"private\":false}", false),
     ] {
-        let world = Mirrored::new();
+        let world = Sourced::new();
         let tip = world.commit("one");
         let api = answering(source, github);
         let row = world.flush();
@@ -1056,7 +1062,7 @@ fn a_private_source_is_pushed_only_to_a_private_copy() {
 
 #[test]
 fn a_private_source_is_not_created_as_a_public_repository() {
-    let world = Mirrored::new();
+    let world = Sourced::new();
     let origin = format!("file://{}", world.root.join("dest").display());
     let api = Github::script(
         "GET forge 200 {\"private\":true,\"internal\":false}\nGET /repos/o/r 404 {}\n",
@@ -1206,7 +1212,8 @@ impl Mirrored {
                 "state_dir": self.root.join("state"),
                 "paused_dir": self.root.join("paused"),
                 "kill_switch": self.root.join("kill"),
-                "quiet_fill": false
+                "quiet_fill": false,
+                "forge": {"url": "https://forge.example"}
             })
             .to_string(),
         )
@@ -1245,7 +1252,21 @@ impl Mirrored {
             out.json()
         };
         at(&["enqueue", "o/r"]);
+        let _forge = self.forge();
         at(&self.check.with(extra))["flush"][0].clone()
+    }
+
+    /// Unless the test scripts its own answers: the forge says of the source what the configuration says of the entry.
+    fn forge(&self) -> Option<Github> {
+        if HTTP.with(|h| h.borrow().is_some()) {
+            return None;
+        }
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(self.root.join("cfg.json")).unwrap()).unwrap();
+        let private = config["repos"]["o/r"]["private"] == true;
+        Some(Github::script(&format!(
+            "GET forge 200 {{\"private\":{private},\"internal\":false}}\nGET /repos/o/r 200 {{\"private\":{private}}}\n"
+        )))
     }
 
     /// The events so far, as (stopped, data).
@@ -1505,4 +1526,261 @@ fn what_a_private_repository_got_without_this_check_is_read_when_it_turns_public
         "{row}"
     );
     assert_eq!(world.pushed(), there);
+}
+
+// ---- an exact copy of every repository: what a fill queues, creates and publishes by itself ----
+
+/// Bare sources `o/<name>.git` (with one commit on `main` unless named in `empty`) and the folder of the copies, with a
+/// configuration without gaps between writes.
+fn copies_setup(
+    repos: &[(&str, bool)],
+    empty: &[&str],
+    extra: Value,
+) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    git(&root, &["init", "-q", "work"]);
+    git(
+        &root.join("work"),
+        &["commit", "-q", "--allow-empty", "-m", "one"],
+    );
+    let mut listed = serde_json::Map::new();
+    for (name, private) in repos {
+        let source = root.join(format!("src/{name}.git"));
+        fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "-q", "--bare"]);
+        if !empty.contains(name) {
+            git(
+                &root.join("work"),
+                &[
+                    "push",
+                    "-q",
+                    source.to_str().unwrap(),
+                    "HEAD:refs/heads/main",
+                ],
+            );
+        }
+        listed.insert(
+            (*name).into(),
+            json!({"source": source, "private": private}),
+        );
+    }
+    let mut config = json!({
+        "repos": listed,
+        "state_dir": root.join("state"),
+        "paused_dir": root.join("paused"),
+        "kill_switch": root.join("kill"),
+        "quiet_fill": false,
+        "forge": {"url": "https://forge.test"},
+        "budgets": {"create_min_gap_secs": 0, "repo_min_gap_secs": 0}
+    });
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        config[key] = value.clone();
+    }
+    fs::write(root.join("cfg.json"), config.to_string()).unwrap();
+    (dir, root)
+}
+
+fn fill(root: &Path) -> Value {
+    let origin = format!("file://{}", root.join("dest").display());
+    let check = Checked::new(root);
+    let out = gate_at(
+        root,
+        true,
+        Some(&origin),
+        &check.with(&["flush", "--create", "--execute"]),
+    );
+    assert!(out.success(), "{}", out.stderr());
+    out.json()
+}
+
+fn listing(org: &str, repos: &str) -> String {
+    format!("GET /orgs/{org}/repos?type=all&per_page=100&page=1 200 {repos}\n")
+}
+
+/// The forge's word that these sources are public.
+fn public(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| {
+            format!("GET https://forge.test/api/v1/repos/{name} 200 {{\"private\":false,\"internal\":false}}\n")
+        })
+        .collect()
+}
+
+fn verdict_of<'a>(report: &'a Value, repo: &str) -> &'a str {
+    report["flush"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["repo"] == repo)
+        .map_or("", |row| row["verdict"].as_str().unwrap())
+}
+
+fn writes(github: &Github) -> Vec<String> {
+    github
+        .log()
+        .into_iter()
+        .filter(|line| !line.starts_with("GET "))
+        .collect()
+}
+
+#[test]
+fn nothing_is_created_under_a_name_that_a_rename_is_still_to_give() {
+    let (_dir, root) = copies_setup(
+        &[("o/new", false)],
+        &[],
+        json!({"renames": [{"from": "o/old", "to": "o/new", "batch": "b1"}]}),
+    );
+    let github = Github::script(&format!(
+        "GET /repos/o/old 200 {{\"full_name\":\"o/old\",\"archived\":true}}\nGET /repos/o/new 404 \n{}",
+        listing("o", r#"[{"name":"old","private":false}]"#)
+    ));
+    let report = fill(&root);
+    assert!(writes(&github).is_empty(), "{:?}", writes(&github));
+    assert!(report.to_string().contains("rename refused"), "{report}");
+    // Queued by a push of the new name, it waits; asked to create it by hand, the gate refuses.
+    gate(&root, &["enqueue", "o/new"]);
+    let report = fill(&root);
+    assert!(
+        verdict_of(&report, "o/new").starts_with("waits for its rename"),
+        "{report}"
+    );
+    let out = gate(&root, &["create", "o/new", "--execute"]);
+    assert!(out.stderr().contains("still due"), "{}", out.stderr());
+    assert!(writes(&github).is_empty(), "{:?}", writes(&github));
+    let status = gate(&root, &["status"]).json();
+    assert_eq!(
+        status["copies"]["github"]["old_name"],
+        json!([{"repo": "o/new", "copy": "o/old"}])
+    );
+}
+
+#[test]
+fn a_listed_repository_with_content_and_no_copy_is_queued_without_a_push() {
+    let (_dir, root) = copies_setup(
+        &[("o/full", false), ("o/empty", false), ("hidden/r", false)],
+        &["o/empty"],
+        json!({}),
+    );
+    let github = Github::script(&format!(
+        "{}{}GET /repos/o/full 404 \nPOST /orgs/o/repos 201 {{\"id\":1,\"private\":false}}\n",
+        public(&["o/full"]),
+        listing("o", "[]")
+    ));
+    let report = fill(&root);
+    assert_eq!(
+        writes(&github),
+        ["POST https://api.example/orgs/o/repos"],
+        "{report}"
+    );
+    let status = gate(&root, &["status"]).json();
+    assert_eq!(
+        status["copies"]["github"]["none"],
+        json!(["o/empty"]),
+        "{status}"
+    );
+    assert_eq!(
+        status["copies"]["github"]["unknown"],
+        json!(["hidden/r"]),
+        "{status}"
+    );
+    assert_eq!(status["copies"]["github"]["have"], 1, "{status}");
+}
+
+#[test]
+fn a_failed_creation_is_recorded_and_the_fill_goes_on_and_takes_it_last() {
+    let (_dir, root) = copies_setup(&[("bad/r", false), ("o/r", false)], &[], json!({}));
+    let github = Github::script(&format!(
+        "{}{}{}GET /repos/bad/r 404 \nGET /repos/o/r 404 \nPOST /orgs/bad/repos 403 \nPOST /orgs/o/repos 201 {{\"id\":1}}\n",
+        public(&["bad/r", "o/r"]),
+        listing("bad", "[]"),
+        listing("o", "[]")
+    ));
+    let report = fill(&root);
+    assert_eq!(verdict_of(&report, "bad/r"), "creation failed", "{report}");
+    assert_eq!(
+        writes(&github),
+        [
+            "POST https://api.example/orgs/bad/repos",
+            "POST https://api.example/orgs/o/repos"
+        ],
+        "{report}"
+    );
+    let status = gate(&root, &["status"]).json();
+    assert!(
+        status["copies"]["github"]["failed"]["bad/r"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("403"),
+        "{status}"
+    );
+    // The next fill takes what failed after the rest.
+    let report = fill(&root);
+    let order: Vec<&str> = report["flush"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["repo"].as_str())
+        .collect();
+    assert_eq!(order.last(), Some(&"bad/r"), "{report}");
+}
+
+#[test]
+fn a_private_copy_of_a_public_repository_is_made_public_only_when_the_forge_has_all_it_holds() {
+    let (_dir, root) = copies_setup(&[("o/same", false), ("o/more", false)], &[], json!({}));
+    for name in ["same", "more"] {
+        let copy = root.join(format!("dest/o/{name}.git"));
+        fs::create_dir_all(&copy).unwrap();
+        git(&copy, &["init", "-q", "--bare"]);
+        git(
+            &root.join("work"),
+            &["push", "-q", copy.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+    }
+    git(&root, &["clone", "-q", "dest/o/more.git", "other"]);
+    git(
+        &root.join("other"),
+        &["commit", "-q", "--allow-empty", "-m", "only on the copy"],
+    );
+    git(
+        &root.join("other"),
+        &["push", "-q", "origin", "HEAD:refs/pull/1/head"],
+    );
+    let github = Github::script(&format!(
+        "{}{}PATCH /repos/o/same 200 {{}}\n",
+        public(&["o/same", "o/more"]),
+        listing(
+            "o",
+            r#"[{"name":"same","private":true},{"name":"more","private":true}]"#
+        )
+    ));
+    let report = fill(&root);
+    assert_eq!(
+        verdict_of(&report, "o/same"),
+        "copy made public",
+        "{report}"
+    );
+    assert!(
+        verdict_of(&report, "o/more").contains("the forge does not have refs/pull/1/head"),
+        "{report}"
+    );
+    assert_eq!(writes(&github), ["PATCH https://api.example/repos/o/same"]);
+}
+
+#[test]
+fn a_rename_that_fails_does_not_hold_back_the_ones_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup_renames(
+        root,
+        json!([{"from": "o/gone", "to": "o/g2", "batch": "b"}, {"from": "o/old", "to": "o/new", "batch": "b"}]),
+    );
+    let _github = Github::script("GET /repos/o/old 404 \nGET /repos/o/new 404 \n");
+    let report = flush(root, true);
+    let rows = report["flush"].to_string();
+    assert!(
+        rows.contains("rename failed") && rows.contains("no GitHub copy under either name"),
+        "{report}"
+    );
 }

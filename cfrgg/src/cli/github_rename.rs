@@ -262,7 +262,7 @@ pub fn rename_repo(
 }
 
 /// The rename rows of the gate configuration that a flush has finished, by `from` (`<state_dir>/renames.json`).
-fn load_done(config: &Config) -> Result<BTreeMap<String, String>> {
+pub(crate) fn load_done(config: &Config) -> Result<BTreeMap<String, String>> {
     match std::fs::read_to_string(config.state_dir.join("renames.json")) {
         Ok(text) => Ok(serde_json::from_str(&text)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -277,6 +277,20 @@ fn save_done(config: &Config, done: &BTreeMap<String, String>) -> Result<()> {
     std::fs::write(&tmp, serde_json::to_string_pretty(done)? + "\n")?;
     std::fs::rename(tmp, path)?;
     Ok(())
+}
+
+/// The names (lower case) that a rename is still to give: nothing is created under one of them.
+pub(crate) fn due_names(config: &Config) -> Result<std::collections::BTreeSet<String>> {
+    if config.renames.is_empty() {
+        return Ok(Default::default());
+    }
+    let done = load_done(config)?;
+    Ok(config
+        .renames
+        .iter()
+        .filter(|row| !done.contains_key(&row.from))
+        .map(|row| row.to.to_lowercase())
+        .collect())
 }
 
 /// Whether the event log already holds the end of `batch`.
@@ -363,7 +377,10 @@ pub(crate) fn flush_renames(
             }
             Err(e) => {
                 report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": "rename failed", "error": e.to_string()}));
-                break;
+                // GitHub's own wait stops them all; any other failure is this row's alone.
+                if config.pace(now()).wait_until > now() {
+                    break;
+                }
             }
         }
     }
