@@ -497,6 +497,15 @@ pub enum Deny {
 }
 
 impl Deny {
+    /// A gap between two writes, or the time GitHub named: it is over without anybody doing anything, and the write can then
+    /// go. A budget used up, the kill switch and an unlisted repository are not of this kind.
+    pub fn ends_by_itself(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateGap { .. } | Self::RepoGap { .. } | Self::RateLimited { .. }
+        )
+    }
+
     pub fn text(&self) -> String {
         match self {
             Self::KillSwitch => "kill switch is set".into(),

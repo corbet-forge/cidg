@@ -67,7 +67,12 @@ pub(crate) enum Step {
     /// The reads allow the rename, but this is a dry run.
     Would,
     /// The gate denies it now (budget, gap, pace, kill switch); `stop` = nothing else may be written in this run.
-    Held { verdict: String, stop: bool },
+    /// `waits`: a gap or GitHub's wait is all that holds it, so a later flush can do it without any event.
+    Held {
+        verdict: String,
+        stop: bool,
+        waits: bool,
+    },
     /// The reads forbid any write; a person decides.
     Refused(&'static str),
 }
@@ -110,6 +115,7 @@ pub(crate) fn step(
         return Ok(Step::Held {
             verdict,
             stop: true,
+            waits: !config.kill_switch.exists(),
         });
     }
     // Reads happen in the dry run as well: a dry run that cannot verify says nothing.
@@ -145,6 +151,7 @@ pub(crate) fn step(
             if let Some(d) = deny(entries) {
                 return Ok(Step::Held {
                     stop: d == gate::Deny::KillSwitch,
+                    waits: d.ends_by_itself(),
                     verdict: d.text(),
                 });
             }
@@ -340,16 +347,17 @@ pub(crate) fn flush_renames(
     token: Option<&str>,
     ledger: &Ledger,
     entries: &mut Vec<Entry>,
-) -> Result<(Vec<Value>, bool)> {
+) -> Result<(Vec<Value>, bool, bool)> {
     let mut report = Vec::new();
     if config.renames.is_empty() {
-        return Ok((report, false));
+        return Ok((report, false, false));
     }
     let mut done = load_done(config)?;
     let listed = done.len();
     done.retain(|from, _| config.renames.iter().any(|r| &r.from == from));
     let mut changed = done.len() != listed;
     let mut stop_all = false;
+    let mut left = false;
     for row in &config.renames {
         if done.contains_key(&row.from) {
             continue;
@@ -366,10 +374,15 @@ pub(crate) fn flush_renames(
                 report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": verdict, "written": written}));
             }
             Ok(Step::Would) => unreachable!("an executing step never answers would"),
-            Ok(Step::Held { verdict, stop }) => {
+            Ok(Step::Held {
+                verdict,
+                stop,
+                waits,
+            }) => {
                 // The creation gap or a budget: the rest waits for the next flush; the kill switch and GitHub's wait stop it all.
                 report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": format!("rename held: {verdict}")}));
                 stop_all = stop;
+                left = waits;
                 break;
             }
             Ok(Step::Refused(why)) => {
@@ -388,7 +401,7 @@ pub(crate) fn flush_renames(
         save_done(config, &done)?;
     }
     if token.is_none() {
-        return Ok((report, stop_all));
+        return Ok((report, stop_all, left));
     }
     let log_path = config.events_log();
     let mut log = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -420,7 +433,7 @@ pub(crate) fn flush_renames(
         }
         report.push(row);
     }
-    Ok((report, stop_all))
+    Ok((report, stop_all, left))
 }
 
 #[cfg(test)]

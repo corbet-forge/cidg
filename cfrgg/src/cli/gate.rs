@@ -184,23 +184,38 @@ pub fn run(options: Options) -> Result<()> {
             &description,
             execute,
         )?,
-        Action::Flush { create, execute } => flush(
-            &config,
-            &publish::Settings {
-                program: options.check_program.clone(),
-                patterns: options.patterns.clone(),
-                licence_stops: options.licence_stops,
-                events: options
-                    .events_file
-                    .clone()
-                    .unwrap_or_else(|| config.state_dir.join("events.jsonl")),
-            },
-            &options.token_env,
-            &options.api,
-            &options.origin,
-            execute,
-            create,
-        )?,
+        Action::Flush { create, execute } => {
+            let done = flush(
+                &config,
+                &publish::Settings {
+                    program: options.check_program.clone(),
+                    patterns: options.patterns.clone(),
+                    licence_stops: options.licence_stops,
+                    events: options
+                        .events_file
+                        .clone()
+                        .unwrap_or_else(|| config.state_dir.join("events.jsonl")),
+                },
+                &options.token_env,
+                &options.api,
+                &options.origin,
+                execute,
+                create,
+            );
+            // GitHub's wait can also end a flush with an error: what is queued is still to do once it is over.
+            let again = match &done {
+                Ok(left) => *left,
+                Err(_) => {
+                    execute
+                        && config.pace(now()).wait_until > now()
+                        && !gate::load_queue(&config.state_dir)?.is_empty()
+                }
+            };
+            if again {
+                run_again(done.as_ref().err().map(ToString::to_string));
+            }
+            done?;
+        }
         Action::Actions {
             repository,
             execute,
@@ -1389,12 +1404,12 @@ struct Publication<'a> {
 impl Publication<'_> {
     /// Makes the copy public when the forge says the source is public and has every ref the copy holds. Returns the
     /// report row and whether the copy is public now. It counts as a push.
-    fn make(&self, ledger: &Ledger, entries: &mut Vec<Entry>) -> Result<(Value, bool)> {
+    fn make(&self, ledger: &Ledger, entries: &mut Vec<Entry>) -> Result<(Value, bool, bool)> {
         let name = self.name;
         let (org, repo) = gate::split(name)?;
         let stays = |why: String| {
             let verdict = format!("copy stays private: {why}");
-            Ok((json!({"repo": name, "verdict": verdict}), false))
+            Ok((json!({"repo": name, "verdict": verdict}), false, false))
         };
         let source = &self.entry.source;
         if source_private(self.config, source) != Some(false) {
@@ -1438,11 +1453,13 @@ impl Publication<'_> {
         };
         let lane = self.entry.lane;
         if let Err(deny) = gate::decide(&self.config.budgets, &world, lane, org, repo, Kind::Push) {
-            return stays(deny.text());
+            let (row, public, _) = stays(deny.text())?;
+            return Ok((row, public, deny.ends_by_itself()));
         }
         let Some(token) = self.token else {
             return Ok((
                 json!({"repo": name, "verdict": "would make the copy public"}),
+                false,
                 false,
             ));
         };
@@ -1467,7 +1484,11 @@ impl Publication<'_> {
         if answer.status != 200 {
             return stays(format!("GitHub API HTTP {}", answer.status));
         }
-        Ok((json!({"repo": name, "verdict": "copy made public"}), true))
+        Ok((
+            json!({"repo": name, "verdict": "copy made public"}),
+            true,
+            false,
+        ))
     }
 }
 
@@ -1479,7 +1500,7 @@ fn flush(
     origin: &str,
     execute: bool,
     create_missing: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let api = api_base(api)?;
     let _lock = gate::StateLock::acquire(&config.state_dir)?;
     let ledger = Ledger::new(&config.state_dir);
@@ -1535,7 +1556,8 @@ fn flush(
     };
     let mut report = Vec::new();
     // Due renames first (their pace is the creations'): a copy must carry its new name before anything else is written.
-    let (renamed, stop) = crate::cli::github_rename::flush_renames(
+    // Whether something can go once a gap is over, with no event to bring the next flush: the caller's exit code.
+    let (renamed, stop, mut left) = crate::cli::github_rename::flush_renames(
         config,
         &api,
         token.as_deref(),
@@ -1559,6 +1581,10 @@ fn flush(
         if !added.is_empty() {
             gate::save_queue(&config.state_dir, &queue)?;
         }
+        // The caller makes the git copy of what is queued here before its next flush, not before this one.
+        left |= added
+            .iter()
+            .any(|name| config.repos.get(name).is_some_and(|r| !r.source.exists()));
         order = gate::order(config, &queue);
     }
     // What failed goes behind everything else, the longest ago first.
@@ -1663,6 +1689,8 @@ fn flush(
                 report.push(
                     json!({"repo": name, "verdict": format!("creation held: {}", deny.text())}),
                 );
+                // One that has failed before is tried again with the next event, not for its own sake.
+                left |= deny.ends_by_itself() && !failures.contains_key(&name);
                 if deny == Deny::KillSwitch {
                     break;
                 }
@@ -1746,6 +1774,7 @@ fn flush(
                 // The repository stays queued; the next flush pushes it with Actions off and enables them afterwards.
                 ensure_actions_disabled(config, org, &api, token, repo)?;
                 report.push(json!({"repo": name, "verdict": "Actions off and verified; the first push waits for the next flush"}));
+                left = true;
                 continue;
             }
         }
@@ -1861,7 +1890,8 @@ fn flush(
                 name: &name,
                 entry,
             };
-            let (mut row, public) = asked.make(&ledger, &mut entries)?;
+            let (mut row, public, waits) = asked.make(&ledger, &mut entries)?;
+            left |= waits;
             if let Some(found) = found {
                 row["check"] = found;
             }
@@ -1896,6 +1926,7 @@ fn flush(
         if let Err(deny) = gate::decide(&config.budgets, &world, entry.lane, org, repo, Kind::Push)
         {
             report.push(json!({"repo": name, "verdict": format!("held: {}", deny.text())}));
+            left |= deny.ends_by_itself();
             if deny == Deny::KillSwitch {
                 break;
             }
@@ -2113,7 +2144,9 @@ fn flush(
                     gate::save_unread(&config.state_dir, &unread)?;
                 }
                 // A copy still to be made public stays queued for the next fill.
-                if !unpublished {
+                if unpublished {
+                    left |= create_missing;
+                } else {
                     queue.retain(|q| q.repo != name);
                 }
                 let mut row = json!({"repo": name, "verdict": "pushed", "lane": entry.lane, "refs_changed": changed});
@@ -2175,7 +2208,8 @@ fn flush(
     }
     publish.events.finish();
     gate::save_queue(&config.state_dir, &queue)?;
-    let mut summary = json!({"flush": report, "executed": execute});
+    let left = execute && left && !config.kill_switch.exists();
+    let mut summary = json!({"flush": report, "executed": execute, "work_left": left});
     if !not_listed.is_empty() {
         summary["copies_not_listed"] = Value::Array(not_listed);
     }
@@ -2183,7 +2217,22 @@ fn flush(
         summary["legacy_pauses_removed"] = json!(released);
     }
     say!("{summary}");
-    Ok(())
+    Ok(left)
+}
+
+/// The exit code of an executing flush that leaves work a wait alone releases (`EX_TEMPFAIL`): run it again.
+pub const RUN_AGAIN: i32 = 75;
+
+/// Ends the process with [`RUN_AGAIN`]: the flush has written everything down and printed its report by now, and `error`
+/// is what it would have failed with.
+fn run_again(error: Option<String>) {
+    if let Some(error) = error {
+        eprintln!("cfrg gate flush: {error}");
+    }
+    #[cfg(test)]
+    crate::cli::gate_scripted::asked_again();
+    #[cfg(not(test))]
+    std::process::exit(RUN_AGAIN);
 }
 
 #[cfg(test)]
