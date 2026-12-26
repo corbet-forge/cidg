@@ -741,24 +741,46 @@ pub(crate) fn github(
     Ok(answer)
 }
 
-/// What the forge says about the repository the mirror `source` (`.../<owner>/<name>.git`) is a copy of.
-fn source_private(config: &Config, source: &Path) -> Option<bool> {
+/// The variable with a read-only token of the forge: without it a private repository is not seen there.
+const FORGE_TOKEN_ENV: &str = "CFRG_FORGEJO_TOKEN";
+
+/// Whether the forge has a repository of exactly this name (case ignored). A renamed one (301), a deleted one and one that
+/// cannot be asked about are not: nothing is created for them.
+///
+/// The token is used for this question only. [`source_private`] stays anonymous on purpose: what only a token sees is not
+/// public.
+fn on_forge(config: &Config, name: &str) -> bool {
+    let token = std::env::var(FORGE_TOKEN_ENV).ok();
+    forge_repository(config, name, token.as_deref())
+        .filter(|(status, _)| *status == 200)
+        .and_then(|(_, body)| body["full_name"].as_str().map(str::to_owned))
+        .is_some_and(|full| full.eq_ignore_ascii_case(name))
+}
+
+/// The forge's answer about `owner/name`: status and body.
+fn forge_repository(config: &Config, name: &str, token: Option<&str>) -> Option<(u16, Value)> {
     let forge = config.forge.as_ref()?;
-    let name = source.file_name()?.to_str()?.strip_suffix(".git")?;
-    let owner = source.parent()?.file_name()?.to_str()?;
-    let url = format!(
-        "{}/api/v1/repos/{owner}/{name}",
-        forge.url.trim_end_matches('/')
-    );
+    let url = format!("{}/api/v1/repos/{name}", forge.url.trim_end_matches('/'));
     let mut wire = settings();
     if let Some(file) = &forge.ca_file {
         wire.roots = cidf::http::Roots::only_pem(&std::fs::read(file).ok()?).ok()?;
     }
-    let request =
+    let mut request =
         cidf::http::Request::new(cidf::http::Method::Get, url).header("Accept", "application/json");
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        request = request.header("Authorization", format!("token {token}"));
+    }
     let answer = transport(wire).send(&request).ok()?;
-    let body: Value = serde_json::from_slice(&answer.body).ok()?;
-    (answer.status == 200)
+    let body = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+    Some((answer.status, body))
+}
+
+/// What the forge says about the repository the mirror `source` (`.../<owner>/<name>.git`) is a copy of.
+fn source_private(config: &Config, source: &Path) -> Option<bool> {
+    let name = source.file_name()?.to_str()?.strip_suffix(".git")?;
+    let owner = source.parent()?.file_name()?.to_str()?;
+    let (status, body) = forge_repository(config, &format!("{owner}/{name}"), None)?;
+    (status == 200)
         .then(|| cfrgf::visibility::source_private_in(&body))
         .flatten()
 }
@@ -861,6 +883,11 @@ fn create(
         .map_err(|_| failure(format!("{token_env} is not set; nothing was created")))?;
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(failure("Invalid credential format"));
+    }
+    if !on_forge(config, name) {
+        return Err(failure(format!(
+            "{name} is listed, but not on the forge; nothing was created"
+        )));
     }
     // Read first: never spend a creation on an existing repository (the POST would answer 422).
     let existing = github(
@@ -1570,6 +1597,9 @@ fn flush(
     let mut copies = gate_copies::load_copies(&config.state_dir)?;
     let mut order = order;
     let mut not_listed = Vec::new();
+    let mut seen = gate_copies::load_seen(&config.state_dir)?;
+    let known = seen.len();
+    seen.extend(copies.repos.keys().cloned());
     // A fill also looks at what GitHub has: what is missing there needs no push to be queued.
     if let (true, true, Some(token), false) = (execute, create_missing, token.as_deref(), stop) {
         let (read, unlisted) = gate_copies::read(config, &api, token, now());
@@ -1577,7 +1607,8 @@ fn flush(
         copies = read;
         gate_copies::save_copies(&config.state_dir, &copies)?;
         let added =
-            gate_copies::enqueue_missing(config, &copies, &due, &entries, &mut queue, now());
+            gate_copies::enqueue_missing(config, &copies, &due, &seen, &entries, &mut queue, now());
+        seen.extend(copies.repos.keys().cloned());
         if !added.is_empty() {
             gate::save_queue(&config.state_dir, &queue)?;
         }
@@ -1653,6 +1684,17 @@ fn flush(
         let mut created = false;
         if remote.is_none() && due.contains(&name.to_lowercase()) {
             report.push(json!({"repo": name, "verdict": "waits for its rename: nothing is created under the new name"}));
+            continue;
+        }
+        if remote.is_some() {
+            seen.insert(name.to_lowercase());
+        } else if seen.contains(&name.to_lowercase()) {
+            report.push(json!({"repo": name, "verdict": "was on GitHub and does not answer there: not created again (`cfrg gate create` does it)"}));
+            continue;
+        } else if create_missing && !on_forge(config, &name) {
+            report.push(
+                json!({"repo": name, "verdict": "listed, but not on the forge: nothing is created"}),
+            );
             continue;
         }
         if remote.is_none() {
@@ -1762,6 +1804,8 @@ fn flush(
             if failures.remove(&name).is_some() {
                 gate_copies::save_failures(&config.state_dir, &failures)?;
             }
+            seen.insert(name.to_lowercase());
+            gate_copies::save_seen(&config.state_dir, &seen)?;
             copies.repos.insert(name.to_lowercase(), entry.private);
             gate_copies::save_copies(&config.state_dir, &copies)?;
             created = true;
@@ -2208,6 +2252,9 @@ fn flush(
     }
     publish.events.finish();
     gate::save_queue(&config.state_dir, &queue)?;
+    if execute && seen.len() != known {
+        gate_copies::save_seen(&config.state_dir, &seen)?;
+    }
     let left = execute && left && !config.kill_switch.exists();
     let mut summary = json!({"flush": report, "executed": execute, "work_left": left});
     if !not_listed.is_empty() {

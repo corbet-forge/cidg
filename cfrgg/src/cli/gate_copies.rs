@@ -56,6 +56,18 @@ pub(crate) fn save_copies(dir: &Path, copies: &Copies) -> Result<()> {
     save(dir, "copies.json", copies)
 }
 
+/// Every name (lower case) that has had a copy: listed, pushed to or created. What is in it and no longer on GitHub was
+/// taken away there, and only a person brings it back (`cfrg gate create`).
+pub(crate) type Seen = BTreeSet<String>;
+
+pub(crate) fn load_seen(dir: &Path) -> Result<Seen> {
+    load(dir, "seen.json")
+}
+
+pub(crate) fn save_seen(dir: &Path, seen: &Seen) -> Result<()> {
+    save(dir, "seen.json", seen)
+}
+
 pub(crate) fn load_failures(dir: &Path) -> Result<Failures> {
     load(dir, "failed.json")
 }
@@ -142,6 +154,7 @@ pub(crate) fn enqueue_missing(
     config: &Config,
     copies: &Copies,
     due: &BTreeSet<String>,
+    seen: &Seen,
     entries: &[Entry],
     queue: &mut Vec<Queued>,
     now: u64,
@@ -159,6 +172,7 @@ pub(crate) fn enqueue_missing(
             .is_some_and(|(org, _)| copies.orgs.contains(&org.to_lowercase()))
             && !copies.repos.contains_key(&lower)
             && !due.contains(&lower)
+            && !seen.contains(&lower)
     };
     let mut waiting: BTreeMap<String, u64> = BTreeMap::new();
     for queued in queue.iter().filter(|q| missing(&q.repo)) {
@@ -203,6 +217,8 @@ pub(crate) fn enqueue_missing(
 pub(crate) fn status(config: &Config, done: &BTreeMap<String, String>) -> Result<Value> {
     let copies = load_copies(&config.state_dir)?;
     let failures = load_failures(&config.state_dir)?;
+    let seen = load_seen(&config.state_dir)?;
+    let mut gone = Vec::new();
     let mut have = 0;
     let (mut old_name, mut none, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
     let mut failed = BTreeMap::new();
@@ -225,7 +241,11 @@ pub(crate) fn status(config: &Config, done: &BTreeMap<String, String>) -> Result
             .split_once('/')
             .is_some_and(|(org, _)| copies.orgs.contains(&org.to_lowercase()))
         {
-            none.push(name);
+            if seen.contains(&lower) {
+                gone.push(name);
+            } else {
+                none.push(name);
+            }
         } else {
             unknown.push(name);
         }
@@ -236,6 +256,8 @@ pub(crate) fn status(config: &Config, done: &BTreeMap<String, String>) -> Result
         "have": have,
         "old_name": old_name,
         "none": none,
+        // Had a copy once; not created again by itself.
+        "gone": gone,
         "failed": failed,
         // Its organisation could not be listed, or nothing was read yet.
         "unknown": unknown,
