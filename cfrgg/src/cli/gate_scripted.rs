@@ -353,12 +353,13 @@ fn pace_of(root: &Path) -> Value {
 fn a_rate_limit_answer_is_waited_out_exactly_and_the_pace_is_halved() {
     let (_dir, root) = create_setup();
     let github = Github::answering(
-        "* * 429 {\"message\":\"You have exceeded a secondary rate limit.\"}\n",
+        "GET forge 200 {\"full_name\":\"o/bulk\"}\n* * 429 {\"message\":\"You have exceeded a secondary rate limit.\"}\n",
         &[("retry-after", "120")],
     );
     let out = create(&root);
     assert!(!out.success(), "the call fails, so the flush ends");
-    assert_eq!(github.log().len(), 1);
+    // one question to the forge, one request to GitHub
+    assert_eq!(github.log().len(), 2);
     let pace = pace_of(&root);
     let wait = pace["wait_seconds"].as_u64().unwrap();
     assert!(
@@ -374,11 +375,11 @@ fn a_rate_limit_answer_is_waited_out_exactly_and_the_pace_is_halved() {
     let again = create(&root);
     assert!(!again.success());
     assert!(again.stdout.contains("GitHub asked to wait"));
-    assert_eq!(github.log().len(), 1, "no request went out during the wait");
+    assert_eq!(github.log().len(), 2, "no request went out during the wait");
     // The credential went as a header of that one request, to the address the gate was given.
     let seen = github.seen();
-    assert_eq!(seen[0].line, "GET https://api.example/repos/o/bulk");
-    assert!(seen[0]
+    assert_eq!(seen[1].line, "GET https://api.example/repos/o/bulk");
+    assert!(seen[1]
         .headers
         .contains(&("Authorization".into(), "token dummy".into())));
     // The wait and the halving end by themselves: the record of an answer from two hours ago holds nothing.
@@ -405,7 +406,7 @@ fn the_primary_limit_is_waited_out_until_its_reset_and_a_plain_refusal_is_no_rat
     let (_dir, root) = create_setup();
     let reset = (now() + 300).to_string();
     let _github = Github::answering(
-        "* * 403 {\"message\":\"API rate limit exceeded\"}\n",
+        "GET forge 200 {\"full_name\":\"o/bulk\"}\n* * 403 {\"message\":\"API rate limit exceeded\"}\n",
         &[
             ("x-ratelimit-remaining", "0"),
             ("x-ratelimit-reset", &reset),
@@ -420,7 +421,7 @@ fn the_primary_limit_is_waited_out_until_its_reset_and_a_plain_refusal_is_no_rat
 
     let (_dir, root) = create_setup();
     let _github = Github::answering(
-        "* * 403 {\"message\":\"Resource not accessible by integration\"}\n",
+        "GET forge 200 {\"full_name\":\"o/bulk\"}\n* * 403 {\"message\":\"Resource not accessible by integration\"}\n",
         &[("x-ratelimit-remaining", "4000")],
     );
     assert!(!create(&root).success());
@@ -1064,7 +1065,7 @@ fn a_private_source_is_not_created_as_a_public_repository() {
     let world = Mirrored::new();
     let origin = format!("file://{}", world.root.join("dest").display());
     let api = Github::script(
-        "GET forge 200 {\"private\":true,\"internal\":false}\nGET /repos/o/r 404 {}\n",
+        "GET forge 200 {\"full_name\":\"o/r\",\"private\":true,\"internal\":false}\nGET /repos/o/r 404 {}\n",
     );
     let out = gate_at(
         &world.root,
@@ -1180,7 +1181,7 @@ fn public(names: &[&str]) -> String {
     names
         .iter()
         .map(|name| {
-            format!("GET https://forge.test/api/v1/repos/{name} 200 {{\"private\":false,\"internal\":false}}\n")
+            format!("GET https://forge.test/api/v1/repos/{name} 200 {{\"full_name\":\"{name}\",\"private\":false,\"internal\":false}}\n")
         })
         .collect()
 }
@@ -1435,4 +1436,70 @@ fn a_wait_that_github_asked_for_is_work_left_while_something_is_queued() {
     fs::write(root.join("kill"), "").unwrap();
     let (report, again) = fill_again(&root);
     assert!(!again, "{report}");
+}
+
+#[test]
+fn nothing_is_created_for_a_repository_the_forge_does_not_have_under_that_name() {
+    // renamed, deleted, answering under another name, and not answering at all; private ones too
+    for forge in ["301 ", "404 {}", "200 {\"full_name\":\"o/newer\"}", "502 "] {
+        let (_dir, root) = copies_setup(&[("o/r", true)], &[], json!({}));
+        let github = Github::script(&format!(
+            "{}GET https://forge.test/api/v1/repos/o/r {forge}\nGET /repos/o/r 404 \n",
+            listing("o", "[]")
+        ));
+        let (report, again) = fill_again(&root);
+        assert_eq!(
+            verdict_of(&report, "o/r"),
+            "listed, but not on the forge: nothing is created",
+            "{forge} {report}"
+        );
+        assert!(writes(&github).is_empty(), "{:?}", writes(&github));
+        assert!(!again, "{report}");
+        let out = gate(&root, &["create", "o/r", "--private", "--execute"]);
+        assert!(
+            out.stderr().contains("not on the forge"),
+            "{}",
+            out.stderr()
+        );
+        assert!(writes(&github).is_empty(), "{:?}", writes(&github));
+    }
+}
+
+#[test]
+fn a_copy_that_was_there_and_is_gone_is_not_created_again_by_itself() {
+    let (_dir, root) = copies_setup(&[("o/r", false)], &[], json!({}));
+    {
+        let _there = Github::script(&format!(
+            "{}{}",
+            public(&["o/r"]),
+            listing("o", r#"[{"name":"r","private":false}]"#)
+        ));
+        fill(&root);
+    }
+    let github = Github::script(&format!(
+        "{}{}GET /repos/o/r 404 \nPOST /orgs/o/repos 201 {{\"id\":1}}\n",
+        public(&["o/r"]),
+        listing("o", "[]")
+    ));
+    // deleted at GitHub: not queued by the fill, and not created when a push queues it
+    let report = fill(&root);
+    assert!(writes(&github).is_empty(), "{report}");
+    let status = gate(&root, &["status"]).json();
+    assert_eq!(
+        status["copies"]["github"]["gone"],
+        json!(["o/r"]),
+        "{status}"
+    );
+    gate(&root, &["enqueue", "o/r"]);
+    let (report, again) = fill_again(&root);
+    assert!(
+        verdict_of(&report, "o/r").starts_with("was on GitHub"),
+        "{report}"
+    );
+    assert!(writes(&github).is_empty(), "{:?}", writes(&github));
+    assert!(!again, "{report}");
+    // a person brings it back
+    let out = gate(&root, &["create", "o/r", "--execute"]);
+    assert!(out.success(), "{}", out.stderr());
+    assert_eq!(writes(&github), ["POST https://api.example/orgs/o/repos"]);
 }

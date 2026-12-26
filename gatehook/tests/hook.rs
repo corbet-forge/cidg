@@ -197,6 +197,7 @@ fn the_secrets_reach_the_children_without_trailing_newlines() {
     let expect: Vec<(String, OsString)> = vec![
         ("CFRG_GITHUB_TOKEN".into(), "gh-token".into()),
         ("CFRG_SYNC_KEY".into(), "sync".into()),
+        ("CFRG_FORGEJO_TOKEN".into(), "forge-token".into()),
     ];
     assert!(fake.calls.iter().all(|c| c.env == expect));
 }
@@ -212,7 +213,10 @@ fn a_missing_sync_key_is_left_out_and_a_missing_token_is_empty_as_before() {
     assert!(err.contains("token"));
     assert_eq!(
         fake.calls[0].env,
-        vec![("CFRG_GITHUB_TOKEN".to_owned(), OsString::new())]
+        vec![
+            ("CFRG_GITHUB_TOKEN".to_owned(), OsString::new()),
+            ("CFRG_FORGEJO_TOKEN".to_owned(), "forge-token".into())
+        ]
     );
 }
 

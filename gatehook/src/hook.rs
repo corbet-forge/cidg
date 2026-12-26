@@ -162,6 +162,10 @@ pub fn run(
     if let Some(key) = options.sync_key_file.as_deref().filter(|p| readable(p)) {
         env.push(("CFRG_SYNC_KEY".into(), secret(key, err)));
     }
+    // The gate asks the forge whether a repository exists before it creates its copy; private ones need the token.
+    if let Some(token) = options.forge_token_file.as_deref().filter(|p| readable(p)) {
+        env.push(("CFRG_FORGEJO_TOKEN".into(), secret(token, err)));
+    }
     mkdir_p(&format!("{state}/gate"), err);
     mkdir_p(&format!("{state}/paused"), err);
 
