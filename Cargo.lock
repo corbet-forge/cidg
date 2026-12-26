@@ -137,8 +137,9 @@ dependencies = [
 [[package]]
 name = "cevt"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-infra/chqe.git?rev=0a780eced278a4ddbe36b9576d6fb90b0a761662#0a780eced278a4ddbe36b9576d6fb90b0a761662"
+source = "git+https://git.corbet.ch/corbet-infra/chqe.git?rev=cb534725b1967dc24abfeb85eb84f3c8ee319c1b#cb534725b1967dc24abfeb85eb84f3c8ee319c1b"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
 ]
