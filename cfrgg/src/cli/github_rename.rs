@@ -24,6 +24,9 @@ pub(crate) enum Plan {
     Rename,
 }
 
+/// The one refusal that no later pass can change by itself: a flush remembers such a row and does not ask again.
+const NEW_NAME_TAKEN: &str = "the new name exists already on GitHub";
+
 pub(crate) fn classify(old: &HttpAnswer, new: &HttpAnswer, org: &str, old_name: &str) -> Plan {
     let full = format!("{org}/{old_name}").to_lowercase();
     let body: Value = serde_json::from_slice(&old.body).unwrap_or(Value::Null);
@@ -34,7 +37,7 @@ pub(crate) fn classify(old: &HttpAnswer, new: &HttpAnswer, org: &str, old_name: 
     };
     match (old.status, new.status) {
         (200, 200) if carries(&body).is_some_and(|f| f != full) => Plan::AlreadyRenamed,
-        (200, 200) => Plan::Refused("the new name exists already on GitHub"),
+        (200, 200) => Plan::Refused(NEW_NAME_TAKEN),
         (200, 404) if carries(&body).is_some_and(|f| f != full) => Plan::AlreadyRenamed,
         (200, 404) if body.get("archived").and_then(Value::as_bool) == Some(true) => {
             Plan::Refused("the copy is archived; GitHub refuses to rename an archived repository")
@@ -384,6 +387,10 @@ pub(crate) fn flush_renames(
                 break;
             }
             Ok(Step::Refused(why)) => {
+                if why == NEW_NAME_TAKEN {
+                    done.insert(row.from.clone(), why.into());
+                    changed = true;
+                }
                 report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": "rename refused", "reason": why}));
             }
             Err(e) => {

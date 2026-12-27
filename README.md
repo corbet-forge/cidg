@@ -41,7 +41,9 @@ list in `copies.json` of the state directory. From it:
 
 Nothing is created under a name that a rename is still to give. A creation that fails is recorded in `failed.json`, the
 fill goes on, and the repository is tried again after everything else. One flush renames as many repositories as the
-creation gap (`create_min_gap_secs`) allows, which with a gap is one.
+creation gap (`create_min_gap_secs`) allows, which with a gap is one. A due rename whose new name exists already on GitHub
+is refused once and then counts as done (`renames.json` says why): later passes do not ask again, and the copy under the
+old name stays as it is. To have it tried again, take its row out of `renames.json`.
 
 A fill also writes the description of a copy, and its homepage and topics if the configuration names them, where they
 differ from what GitHub lists: one write per repository and run, counted with the creations. These writes are recorded in

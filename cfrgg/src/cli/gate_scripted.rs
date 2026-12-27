@@ -728,6 +728,29 @@ fn a_flush_takes_one_rename_per_creation_gap_and_the_batch_waits() {
 }
 
 #[test]
+fn a_rename_whose_new_name_exists_is_asked_once() {
+    let (_d, root) = rename_setup();
+    setup_renames(
+        &root,
+        json!([{"from": "o/old", "to": "o/new", "batch": "A2"}]),
+    );
+    let script = "GET /repos/o/old 200 {\"full_name\":\"o/old\",\"archived\":false}\nGET /repos/o/new 200 {\"full_name\":\"o/new\"}\nPOST https://notice.example/topic 200 ok\n";
+    let github = Github::script(script);
+    let report = flush(&root, true);
+    let rows = report["flush"].as_array().unwrap();
+    assert_eq!(rows[0]["verdict"], "rename refused", "{report}");
+    assert_eq!(rows[1]["event"], "rename-batch-done", "{report}");
+    assert_eq!(
+        events(&root)[0]["repositories"][0]["verdict"],
+        "the new name exists already on GitHub"
+    );
+    let asked = github.log().len();
+    let again = flush(&root, true);
+    assert_eq!(github.log().len(), asked, "{again}");
+    assert!(github.log().iter().all(|l| !l.starts_with("PATCH ")));
+}
+
+#[test]
 fn a_dry_flush_lists_due_renames_and_asks_github_nothing() {
     let (_d, root) = rename_setup();
     setup_renames(
