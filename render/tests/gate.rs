@@ -275,6 +275,7 @@ fn a_catalog_hold_keeps_the_standing_entry_and_another_reason_still_removes_it()
         config(&rendered)["repos"]["o/vault"]["description"],
         "as it stood"
     );
+    assert_eq!(config(&rendered)["repos"]["o/vault"]["held"], true);
     assert_eq!(rendered.notes.len(), 1, "{:?}", rendered.notes);
     assert!(rendered.notes[0].contains("o/gone is held in the catalog, and also held"));
 }

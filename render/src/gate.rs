@@ -471,6 +471,11 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
                 py_repr(&Value::String(key))
             ));
         }
+        // a declared hold wins over everything: the gate writes nothing to this copy, pushes and words included
+        let mut entry = entry;
+        if let Some(entry) = entry.as_object_mut() {
+            entry.insert("held".into(), true.into());
+        }
         repos.insert(key, entry);
     }
     for key in keep.into_iter().flat_map(|k| k.keys()) {

@@ -198,14 +198,18 @@ pub(crate) fn enqueue_missing(
             && !seen.contains(&lower)
     };
     let mut waiting: BTreeMap<String, u64> = BTreeMap::new();
-    for queued in queue.iter().filter(|q| missing(&q.repo)) {
+    for queued in queue
+        .iter()
+        .filter(|q| missing(&q.repo) && !config.held(&q.repo))
+    {
         if let Some((org, _)) = queued.repo.split_once('/') {
             *waiting.entry(org.to_owned()).or_default() += 1;
         }
     }
     let mut added = Vec::new();
     for (name, entry) in &config.repos {
-        if queue.iter().any(|q| &q.repo == name) {
+        // nothing is written for a held repository, so it takes no creation slot either
+        if config.held(name) || queue.iter().any(|q| &q.repo == name) {
             continue;
         }
         let publish = !entry.private && copies.repos.get(&name.to_lowercase()) == Some(&true);
