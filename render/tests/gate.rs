@@ -127,6 +127,15 @@ fn test_a_renamed_repository_keeps_its_old_github_key_and_uses_the_current_forge
     let forge = FakeForge::new()
         .search(&[repo("know-org/ckgc", true, "new")])
         .renamed("know-org/coding", "know-org/ckgc");
+    // a key that differs from its source has to be declared, or it is a row a rename left behind
+    assert!(f
+        .render(&forge)
+        .unwrap_err()
+        .contains("left its row behind"));
+    f.catalog["former_names"] = json!({"know-org/coding": "the copy keeps the old name"});
+    let forge = FakeForge::new()
+        .search(&[repo("know-org/ckgc", true, "new")])
+        .renamed("know-org/coding", "know-org/ckgc");
     let rendered = f.render(&forge).unwrap();
     assert_eq!(rendered.repos, ["know-org/coding"]);
     let c = config(&rendered);
@@ -145,6 +154,7 @@ fn test_an_archive_repository_is_left_out_and_a_moved_one_is_dropped() {
         "consulting/decks": entry("/state/src/consulting/decks.git", "d"),
         "o/meetings-old": entry("/state/src/o/meetings-old.git", "m"),
     }, "budgets": {}});
+    f.catalog["former_names"] = json!({"o/meetings-old": "the copy keeps the old name"});
     let forge = FakeForge::new()
         .search(&[
             repo("archive-org/decks", true, "d"),
@@ -212,8 +222,7 @@ fn held_catalog_sits_between_skip_repositories_and_contributed() {
     assert_eq!(rendered.skipped.get("skip_repositories"), Some(&1));
     assert_eq!(rendered.skipped.get("held_catalog"), None);
 
-    // A repository in both `catalog.held` and `contributed` (or a placement hold) counts as
-    // `held_catalog`.
+    // What else drops a repository wins over `catalog.held` and is what it counts as.
     let mut f = Fixture::new();
     f.declaration = decl(&["o"]);
     f.catalog["held"] = json!({"o/b": "held as diverged", "O/C": "held as diverged"});
@@ -229,7 +238,9 @@ fn held_catalog_sits_between_skip_repositories_and_contributed() {
     ]);
     let rendered = f.render(&forge).unwrap();
     assert_eq!(rendered.repos, ["o/kept"]);
-    assert_eq!(rendered.skipped.get("held_catalog"), Some(&2));
+    assert_eq!(rendered.skipped.get("held_catalog"), None);
+    assert_eq!(rendered.skipped.get("contributed"), Some(&1));
+    assert_eq!(rendered.skipped.get("held"), Some(&1));
 
     // A `catalog.keep` key excluded by `catalog.held` refuses the render.
     let mut f = Fixture::new();
@@ -241,6 +252,48 @@ fn held_catalog_sits_between_skip_repositories_and_contributed() {
         .render(&forge)
         .unwrap_err()
         .contains("not a rendered repository"));
+}
+
+#[test]
+fn a_catalog_hold_keeps_the_standing_entry_and_another_reason_still_removes_it() {
+    let mut f = Fixture::new();
+    f.declaration = decl(&["o"]);
+    f.catalog["held"] = json!({"O/Vault": "held", "o/gone": "held"});
+    f.template = json!({"repos": {
+        "o/vault": entry("/state/src/o/vault.git", "as it stood"),
+        "o/gone": entry("/state/src/o/gone.git", "g"),
+    }, "budgets": {}});
+    f.placement = json!({
+        "contributed": [],
+        "derive": {"exclude": []},
+        "repositories": [row("o/gone", Some("placement hold"), vec![])],
+    });
+    let forge = FakeForge::new().search(&[repo("o/vault", true, "new"), repo("o/gone", true, "g")]);
+    let rendered = f.render(&forge).unwrap();
+    assert_eq!(rendered.repos, ["o/vault"]);
+    assert_eq!(
+        config(&rendered)["repos"]["o/vault"]["description"],
+        "as it stood"
+    );
+    assert_eq!(rendered.notes.len(), 1, "{:?}", rendered.notes);
+    assert!(rendered.notes[0].contains("o/gone is held in the catalog, and also held"));
+}
+
+#[test]
+fn a_repository_renamed_at_the_forge_first_takes_the_new_name_with_its_row() {
+    let mut f = due_batch_fixture(&["b1"]);
+    f.declaration = decl(&["o"]);
+    f.renames.insert("b1".into(), "o/old\to/new\n".into());
+    f.template = json!({"repos": {"o/old": entry("/state/src/o/old.git", "d")}, "budgets": {}});
+    let forge = FakeForge::new()
+        .search(&[repo("o/new", true, "d")])
+        .renamed("o/old", "o/new");
+    let rendered = f.render(&forge).unwrap();
+    assert_eq!(rendered.repos, ["o/new"]);
+    assert_eq!(
+        config(&rendered)["renames"],
+        json!([{"batch": "b1", "from": "o/old", "to": "o/new"}])
+    );
 }
 
 #[test]

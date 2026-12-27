@@ -123,9 +123,11 @@ pub fn replicated(settings: &Settings, facts: &Facts) -> Result<Vec<String>> {
             .find(|(p, _)| *p == forgejo)
             .map(|(_, v)| v.as_slice())
             .unwrap_or(&[]);
+        // a destination the placement holds is never written
+        let held = held_destinations(native, forgejo);
         if locations
             .keys()
-            .any(|f| f != primary && !have.contains(&f.as_str()))
+            .any(|f| f != primary && !have.contains(&f.as_str()) && !held.contains(f.as_str()))
         {
             covered.insert(forgejo.to_owned());
         }
@@ -133,6 +135,34 @@ pub fn replicated(settings: &Settings, facts: &Facts) -> Result<Vec<String>> {
     let mut paths: Vec<String> = covered.into_iter().collect();
     paths.sort_by(|a, b| (a.to_lowercase(), a.as_str()).cmp(&(b.to_lowercase(), b.as_str())));
     Ok(paths)
+}
+
+/// The forges the placement holds for `path` (compared without case): a held destination, and every outside forge of a
+/// held row. A later row of the same path with a hold replaces an earlier one.
+fn held_destinations<'a>(native: &'a [Value], path: &str) -> BTreeSet<&'a str> {
+    let set = |v: &Value| !v.is_null();
+    let path = path.to_lowercase();
+    let mut held = BTreeSet::new();
+    for row in native {
+        if row["path"].as_str().map(str::to_lowercase) != Some(path.clone()) {
+            continue;
+        }
+        let mut of_row: BTreeSet<&str> = row["destinations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d.get("hold").is_some_and(set))
+            .filter_map(|d| d["provider"].as_str())
+            .collect();
+        if row.get("hold").is_some_and(set) {
+            // as the replication does it: a held row holds these, whatever its destinations say
+            of_row = ["gitlab", "bitbucket", "github"].into();
+        }
+        if !of_row.is_empty() {
+            held = of_row;
+        }
+    }
+    held
 }
 
 /// The file's text: a JSON array, one entry per line. An empty list is refused, never written.

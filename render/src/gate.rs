@@ -6,9 +6,17 @@
 //! path. The gate key is the outside copy's name; the source is the forge primary's CURRENT name, so a repository renamed
 //! on the forge keeps its existing key (the old source is resolved through the forge's redirect).
 //!
+//! The catalog's `held` repositories get no new entry. One whose entry, under that same name, already stands in the
+//! template keeps it exactly as it is. Anything else that drops the repository (a placement hold, an exclude, ...) wins
+//! over that: the entry goes, and the render says so.
+//!
+//! A rename of a due batch gets a row in `renames` while its old or new name is a forge primary; where the forge was
+//! renamed first, the copy's entry takes the new name with the row.
+//!
 //! Rendering refuses (an `Err`) when two entries would write the same outside name, when a source is not declared by the
-//! forge state (explicitly, or by the declaration's default: a private primary under a declared organisation), or when a
-//! `keep` key is not a rendered repository.
+//! forge state (explicitly, or by the declaration's default: a private primary under a declared organisation), when a key
+//! that differs from its source is neither in a due rename nor in the catalog's `former_names`, or when a `keep` key is
+//! not a rendered repository.
 use crate::forge::Forge;
 use crate::settings::Settings;
 use crate::text::{fnmatch, is_alnum};
@@ -42,6 +50,8 @@ pub struct Rendered {
     /// The gate keys, in rendered order.
     pub repos: Vec<String>,
     pub skipped: BTreeMap<String, u64>,
+    /// What a person should read: a catalog-held repository whose standing entry another reason removed.
+    pub notes: Vec<String>,
 }
 
 fn get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
@@ -111,7 +121,7 @@ pub fn held_repositories(placement: &Value) -> Result<HashMap<String, String>> {
     Ok(held)
 }
 
-/// The gate's `renames` rows of the due batches whose old name is still a forge primary, in batch and file order.
+/// The gate's `renames` rows of the due batches whose old or new name is a forge primary, in batch and file order.
 fn due_renames(
     inputs: &Inputs,
     primaries_by_lower: &HashMap<String, String>,
@@ -146,18 +156,27 @@ fn due_renames(
                 row.insert("from".into(), from.clone().into());
                 row.insert("to".into(), new.into());
                 rows.push(Value::Object(row));
+            } else if primaries_by_lower.contains_key(&new.to_lowercase()) {
+                // the forge was renamed first: the copy still carries the old name
+                let mut row = Map::new();
+                row.insert("batch".into(), batch.into());
+                row.insert("from".into(), old.into());
+                row.insert("to".into(), new.into());
+                rows.push(Value::Object(row));
             }
         }
     }
     Ok(rows)
 }
 
-/// Refuse duplicate outside names and sources the forge declaration does not have.
+/// Refuse duplicate outside names, a name a rename or move left behind (`former` names the ones that may differ from
+/// their source) and sources the forge declaration does not have.
 fn check_entries(
     entries: &[(String, Value, String)],
     listed: &[Value],
     declaration: &Value,
     prefix: &str,
+    former: &HashSet<String>,
 ) -> Result<()> {
     let mut seen: HashMap<String, (String, String)> = HashMap::new();
     for (key, _, source) in entries {
@@ -173,6 +192,15 @@ fn check_entries(
             ));
         }
         seen.insert(lower, (key.clone(), source.clone()));
+    }
+    for (key, _, source) in entries {
+        let path = source_repo(source, prefix)?;
+        if key.to_lowercase() != path.to_lowercase() && !former.contains(&key.to_lowercase()) {
+            return Err(format!(
+                "github-gate-render: {} is not the name of its source {path}: a rename or move left its row behind (take the row out, or declare the name in `former_names` of configs/ci/github-gate.json when the GitHub copy still carries it)",
+                py_repr(&Value::String(key.clone()))
+            ));
+        }
     }
     let mut owners: HashSet<String> = get(declaration, "organizations")
         .and_then(Value::as_object)
@@ -277,6 +305,15 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
         by_lower.insert(name.to_lowercase(), name.to_owned());
     }
 
+    let renames = due_renames(inputs, &by_lower)?;
+    let side = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
+    // A copy which the gate renames after the forge: its key is the new name, never a second copy beside the old one.
+    let renamed_copy: HashMap<String, String> = renames
+        .iter()
+        .map(|row| (side(row, "from").to_lowercase(), side(row, "to")))
+        .filter(|(from, _)| !by_lower.contains_key(from))
+        .collect();
+
     // Keep the outside copy's existing key when its previous forge source now redirects to a current primary.
     let mut bindings: HashMap<String, Vec<String>> = HashMap::new();
     for (key, entry) in template_repos.into_iter().flatten() {
@@ -302,6 +339,13 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
         }
     }
 
+    let standing: HashMap<String, (&String, &Value)> = template_repos
+        .into_iter()
+        .flatten()
+        .map(|(key, entry)| (key.to_lowercase(), (key, entry)))
+        .collect();
+    let mut carried: Vec<(String, Value)> = Vec::new();
+    let mut notes = Vec::new();
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
     let mut entries: Vec<(String, Value, String)> = Vec::new();
     let mut sorted: Vec<&Value> = listed.iter().collect();
@@ -331,8 +375,6 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
             Some("skip_owners")
         } else if skip_repositories.contains(&lower) {
             Some("skip_repositories")
-        } else if held_catalog.contains(&lower) {
-            Some("held_catalog")
         } else if contributed.contains(&lower) {
             Some("contributed")
         } else if held.contains_key(&lower) {
@@ -346,15 +388,33 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
         } else if throwaway {
             // a repository that carries the topic "throwaway" is never mirrored
             Some("throwaway")
+        } else if held_catalog.contains(&lower) {
+            Some("held_catalog")
         } else {
             None
         };
+        // The catalog's hold keeps a standing entry only when nothing else drops the repository.
+        if let (Some(why), Some((key, entry))) = (why, standing.get(&lower)) {
+            if why == "held_catalog" {
+                carried.push(((*key).clone(), (*entry).clone()));
+            } else if held_catalog.contains(&lower) {
+                notes.push(format!(
+                    "github-gate-render: {path} is held in the catalog, and also {why}: its standing entry goes"
+                ));
+            }
+        }
         if let Some(why) = why {
             *skipped.entry(why.to_owned()).or_default() += 1;
             continue;
         }
-        let mut keys = bindings.get(path).cloned().unwrap_or_default();
+        let mut keys: Vec<String> = bindings
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|k| renamed_copy.get(&k.to_lowercase()).unwrap_or(k).clone())
+            .collect();
         keys.sort();
+        keys.dedup();
         if keys.is_empty() {
             keys.push(path.to_owned());
         }
@@ -363,11 +423,17 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
             entries.push((key, repo.clone(), source.clone()));
         }
     }
+    let mut former = lower_set(get(catalog, "former_names"));
+    for row in &renames {
+        former.insert(side(row, "from").to_lowercase());
+        former.insert(side(row, "to").to_lowercase());
+    }
     check_entries(
         &entries,
         &listed,
         inputs.declaration,
         &settings.source_prefix,
+        &former,
     )?;
 
     let keep = get(catalog, "keep").and_then(Value::as_object);
@@ -397,6 +463,15 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
             entry.insert("keep".into(), Value::Array(list));
         }
         repos.insert(key.clone(), Value::Object(entry));
+    }
+    for (key, entry) in carried {
+        if repos.keys().any(|k| k.to_lowercase() == key.to_lowercase()) {
+            return Err(format!(
+                "github-gate-render: {} is held with a standing entry, and another source would write to that name",
+                py_repr(&Value::String(key))
+            ));
+        }
+        repos.insert(key, entry);
     }
     for key in keep.into_iter().flat_map(|k| k.keys()) {
         if !repos.contains_key(key) {
@@ -453,7 +528,6 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
     );
     config.insert("budgets".into(), Value::Object(budgets));
     config.insert("repos".into(), Value::Object(repos.clone()));
-    let renames = due_renames(inputs, &by_lower)?;
     if !renames.is_empty() {
         config.insert("renames".into(), Value::Array(renames));
     }
@@ -509,5 +583,6 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
         ],
         repos: repos.keys().cloned().collect(),
         skipped,
+        notes,
     })
 }

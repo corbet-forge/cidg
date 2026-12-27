@@ -70,6 +70,9 @@ pub fn gate(env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> 
         renames: &renames,
     };
     let rendered = gate::render(&inputs, &forge)?;
+    for note in &rendered.notes {
+        let _ = writeln!(err, "{note}");
+    }
     let stale: Vec<&String> = rendered
         .files
         .iter()

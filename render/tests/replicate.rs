@@ -47,11 +47,11 @@ fn a_destination_with_a_live_native_mirror_is_not_replicated_and_the_rest_decide
             {"path": "o/e", "destinations": [{"provider": "gitlab", "remote_name": "r", "absent": true}]},
         ]),
     );
-    // a: covered natively (not listed); b: bitbucket still missing; d: held, so not live; e: absent, so not live;
+    // a: covered natively (not listed); b: bitbucket still missing; d: held, so never written; e: absent, so not live;
     // core-a: the file's entry replaces the core's of the same name (no gitlab mirror)
     assert_eq!(
         replicated(&settings(), &f).unwrap(),
-        ["example-org/core-a", "o/b", "o/d", "o/e"]
+        ["example-org/core-a", "o/b", "o/e"]
     );
 }
 
