@@ -1599,7 +1599,7 @@ fn a_dry_fill_previews_every_creation_and_publication_and_writes_nothing() {
         "would do nothing: o/gone: was on GitHub",
         "would do nothing: o/empty: source has no branches",
         "would do nothing: o/shown: copy stays private",
-        "would create 2 public and 1 private, rename 0, make public 0; nothing for 3; 1 in place",
+        "would create 2 public and 1 private, rename 0, make public 0, set settings of 0; nothing for 3; 1 in place",
         "1 GitHub API requests",
     ] {
         assert!(said.contains(line), "{line}\n{said}");
@@ -1637,4 +1637,150 @@ fn a_dry_fill_previews_every_creation_and_publication_and_writes_nothing() {
         "{:?}",
         github.log()
     );
+}
+
+// ---- the words of a copy: description, homepage and topics follow the primary ----
+
+/// `o/<name>` listed with these words, and configured with those of `config`.
+fn words_setup(
+    name: &str,
+    private: bool,
+    config: Value,
+    gap: u64,
+) -> (tempfile::TempDir, PathBuf, String) {
+    let (dir, root) = copies_setup(
+        &[(name, private)],
+        &[],
+        json!({"budgets": {"create_min_gap_secs": gap, "repo_min_gap_secs": 0}}),
+    );
+    let file = root.join("cfg.json");
+    let mut full: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    for (key, value) in config.as_object().unwrap() {
+        full["repos"][name][key] = value.clone();
+    }
+    fs::write(&file, full.to_string()).unwrap();
+    let forge = if private {
+        format!("GET https://forge.test/api/v1/repos/{name} 404 \n")
+    } else {
+        public(&[name])
+    };
+    (dir, root, forge)
+}
+
+fn bodies(github: &Github) -> Vec<(String, Value)> {
+    github
+        .seen()
+        .into_iter()
+        .filter(|s| !s.line.starts_with("GET "))
+        .map(|s| (s.line, serde_json::from_slice(&s.body.unwrap()).unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_fill_writes_the_words_that_differ_one_write_per_run() {
+    let (_d, root, forge) = words_setup(
+        "o/r",
+        false,
+        json!({"description": "new", "homepage": "https://h.test", "topics": ["B", "a"]}),
+        0,
+    );
+    let listed =
+        r#"[{"name":"r","private":false,"description":"old","homepage":null,"topics":["a","b"]}]"#;
+    let github = Github::script(&format!(
+        "{forge}{}PATCH /repos/o/r 200 {{}}\n",
+        listing("o", listed)
+    ));
+    let report = fill(&root);
+    assert_eq!(verdict_of(&report, "o/r"), "settings written", "{report}");
+    assert_eq!(
+        bodies(&github),
+        [(
+            "PATCH https://api.example/repos/o/r".to_owned(),
+            json!({"description": "new", "homepage": "https://h.test"})
+        )]
+    );
+    let ledger = fs::read_to_string(root.join("state/ledger.jsonl")).unwrap();
+    assert!(ledger.contains("\"kind\":\"settings\""), "{ledger}");
+}
+
+#[test]
+fn topics_are_a_write_of_their_own_and_wait_for_the_gap() {
+    let (_d, root, forge) = words_setup("o/r", false, json!({"topics": ["x"]}), 300);
+    let listed = r#"[{"name":"r","private":false,"description":null,"topics":[]}]"#;
+    let github = Github::script(&format!(
+        "{forge}{}PUT /repos/o/r/topics 200 {{}}\n",
+        listing("o", listed)
+    ));
+    fill(&root);
+    assert_eq!(
+        bodies(&github),
+        [(
+            "PUT https://api.example/repos/o/r/topics".to_owned(),
+            json!({"names": ["x"]})
+        )]
+    );
+    // inside the creation gap nothing more is written
+    fill(&root);
+    assert_eq!(writes(&github).len(), 1);
+}
+
+#[test]
+fn a_held_an_archived_and_a_kill_switched_copy_keep_their_words() {
+    let (_d, root, forge) = words_setup("o/r", false, json!({"description": "new"}), 0);
+    let listed = r#"[{"name":"r","private":false,"archived":true,"description":"old"}]"#;
+    let github = Github::script(&format!("{forge}{}", listing("o", listed)));
+    let report = fill(&root);
+    assert_eq!(
+        verdict_of(&report, "o/r"),
+        "settings left alone",
+        "{report}"
+    );
+    assert!(writes(&github).is_empty(), "{:?}", github.log());
+    drop(github);
+    let github = Github::script(&format!(
+        "{forge}{}",
+        listing("o", r#"[{"name":"r","private":false,"description":"old"}]"#)
+    ));
+    fs::create_dir_all(root.join("state")).unwrap();
+    fs::write(
+        root.join("state/diverged.json"),
+        r#"{"o/r":{"since":1,"seen":1,"hold":"push-rejected","refs":[],"refs_total":0,"fingerprint":"f"}}"#,
+    )
+    .unwrap();
+    fill(&root);
+    assert!(writes(&github).is_empty(), "{:?}", github.log());
+}
+
+#[test]
+fn a_public_copy_of_a_private_source_is_told_nothing() {
+    let (_d, root, forge) = words_setup("o/r", true, json!({"description": "secret"}), 0);
+    let github = Github::script(&format!(
+        "{forge}{}",
+        listing("o", r#"[{"name":"r","private":false,"description":"old"}]"#)
+    ));
+    let report = fill(&root);
+    assert!(
+        verdict_of(&report, "o/r").starts_with("settings refused"),
+        "{report}"
+    );
+    assert!(writes(&github).is_empty(), "{:?}", github.log());
+}
+
+#[test]
+fn a_dry_fill_says_what_it_would_write_and_that_a_description_is_cleared() {
+    let (_d, root, forge) = words_setup("o/r", false, json!({}), 0);
+    let github = Github::script(&format!(
+        "{forge}{}",
+        listing("o", r#"[{"name":"r","private":false,"description":"old"}]"#)
+    ));
+    let origin = format!("file://{}", root.join("dest").display());
+    let out = gate_at(&root, true, Some(&origin), &["flush", "--create"]);
+    assert!(out.success(), "{}", out.stderr());
+    for line in [
+        "would set settings o/r: description \"old\" is cleared",
+        "set settings of 1",
+    ] {
+        assert!(out.stdout.contains(line), "{line}\n{}", out.stdout);
+    }
+    assert!(writes(&github).is_empty(), "{:?}", github.log());
 }

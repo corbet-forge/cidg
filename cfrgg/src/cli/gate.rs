@@ -283,6 +283,7 @@ fn status(config: &Config) -> Result<Value> {
         "created": {"day": count(&entries, day, Kind::Create), "day_budget": b.new_repos_per_day},
         // A rename is counted with the creations (`created` above includes none of them; both draw on the creation budgets).
         "renamed": {"day": count(&entries, day, Kind::Rename), "day_budget": b.new_repos_per_day},
+        "settings_written": {"day": count(&entries, day, Kind::Settings), "day_budget": b.new_repos_per_day},
         "actions_runs": {"day": count(&entries, day, Kind::ActionsRun), "day_budget": b.actions_runs_per_day},
     }))
 }
@@ -761,7 +762,7 @@ pub(crate) fn source_private(config: &Config, source: &Path) -> Option<bool> {
 
 /// Why nothing may be written to the GitHub copy `org/repo`, or `None` (`cfrgf::visibility`). The copy is read, unless
 /// `planned` says what it is about to be created as; the forge is asked only when the copy is not known to be private.
-fn visibility_refusal(
+pub(crate) fn visibility_refusal(
     config: &Config,
     api: &str,
     token: &str,
@@ -2112,6 +2113,22 @@ fn flush(
                 }
             }
         }
+    }
+    // The words of the copies come last: creations and pushes have the gap first.
+    if let (true, Some(token), false) = (listed_now, token.as_deref(), stop) {
+        let held: BTreeSet<String> = diverged.keys().cloned().collect();
+        let (rows, waits) = crate::cli::gate_settings::apply(
+            config,
+            &api,
+            token,
+            &copies,
+            &held,
+            &due,
+            &ledger,
+            &mut entries,
+        )?;
+        report.extend(rows);
+        left |= waits;
     }
     gate::save_queue(&config.state_dir, &queue)?;
     if execute && seen.len() != known {

@@ -21,6 +21,18 @@ pub(crate) struct Copies {
     pub orgs: BTreeSet<String>,
     /// `org/repo` of every repository listed there, and whether it is private.
     pub repos: BTreeMap<String, bool>,
+    /// The same names with the words GitHub lists for them.
+    #[serde(default)]
+    pub about: BTreeMap<String, About>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub(crate) struct About {
+    pub private: bool,
+    pub description: String,
+    pub homepage: String,
+    pub topics: Vec<String>,
+    pub archived: bool,
 }
 
 /// A creation that failed, with its reason.
@@ -96,7 +108,10 @@ pub(crate) fn read(config: &Config, api: &str, token: &str, now: u64) -> (Copies
         match list(config, api, token, org) {
             Ok(repos) => {
                 copies.orgs.insert(org.to_lowercase());
-                copies.repos.extend(repos);
+                for (name, about) in repos {
+                    copies.repos.insert(name.clone(), about.private);
+                    copies.about.insert(name, about);
+                }
             }
             Err(e) => {
                 report.push(json!({"org": org, "verdict": format!("copies not listed: {e}")}))
@@ -106,7 +121,7 @@ pub(crate) fn read(config: &Config, api: &str, token: &str, now: u64) -> (Copies
     (copies, report)
 }
 
-fn list(config: &Config, api: &str, token: &str, org: &str) -> Result<Vec<(String, bool)>> {
+fn list(config: &Config, api: &str, token: &str, org: &str) -> Result<Vec<(String, About)>> {
     let mut repos = Vec::new();
     for page in 1.. {
         let answer = github(
@@ -126,10 +141,18 @@ fn list(config: &Config, api: &str, token: &str, org: &str) -> Result<Vec<(Strin
         let full = rows.len() == 100;
         for row in rows {
             if let Some(name) = row["name"].as_str() {
-                repos.push((
-                    format!("{org}/{name}").to_lowercase(),
-                    row["private"].as_bool().unwrap_or(true),
-                ));
+                let text = |key: &str| row[key].as_str().unwrap_or("").to_owned();
+                let topics = row["topics"].as_array().into_iter().flatten();
+                let about = About {
+                    private: row["private"].as_bool().unwrap_or(true),
+                    description: text("description"),
+                    homepage: text("homepage"),
+                    topics: topics
+                        .filter_map(|t| t.as_str().map(str::to_owned))
+                        .collect(),
+                    archived: row["archived"].as_bool().unwrap_or(false),
+                };
+                repos.push((format!("{org}/{name}").to_lowercase(), about));
             }
         }
         if !full {
