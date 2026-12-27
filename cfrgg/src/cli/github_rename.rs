@@ -211,6 +211,8 @@ pub fn rename_repo(
         return Err(failure("the new name is the old name"));
     }
     let new_full = format!("{org}/{to}");
+    crate::cli::gate::not_held(config, name)?;
+    crate::cli::gate::not_held(config, &new_full)?;
     if !config.repos.contains_key(name) && !config.repos.contains_key(&new_full) {
         return Err(failure(format!(
             "neither {name} nor {new_full} is listed in the gate configuration"
@@ -352,6 +354,10 @@ pub(crate) fn flush_renames(
     let mut left = false;
     for row in &config.renames {
         if done.contains_key(&row.from) {
+            continue;
+        }
+        if config.held(&row.from) || config.held(&row.to) {
+            report.push(json!({"rename": row.from, "to": row.to, "batch": row.batch, "verdict": crate::cli::gate::HELD}));
             continue;
         }
         let Some(token) = token else {

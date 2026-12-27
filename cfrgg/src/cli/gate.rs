@@ -272,6 +272,17 @@ pub fn run(options: Options) -> Result<()> {
     Ok(())
 }
 
+/// What is said of a repository whose entry is held.
+pub(crate) const HELD: &str = "held in the configuration: nothing is written";
+
+/// The commands that write to one repository refuse a held one.
+pub(crate) fn not_held(config: &Config, name: &str) -> Result<()> {
+    if config.held(name) {
+        return Err(failure(format!("{name} is {HELD}")));
+    }
+    Ok(())
+}
+
 fn count(entries: &[Entry], since: u64, kind: Kind) -> usize {
     entries
         .iter()
@@ -311,6 +322,8 @@ fn status(config: &Config) -> Result<Value> {
         "created": {"day": count(&entries, day, Kind::Create), "day_budget": b.new_repos_per_day},
         // A rename is counted with the creations (`created` above includes none of them; both draw on the creation budgets).
         "renamed": {"day": count(&entries, day, Kind::Rename), "day_budget": b.new_repos_per_day},
+        "held": config.repos.iter().filter(|(_, e)| e.held).map(|(n, _)| n).collect::<Vec<_>>(),
+        "settings_refused": crate::cli::gate_settings::refusals(config)?,
         "settings_written": {"day": count(&entries, day, Kind::Settings), "day_budget": b.new_repos_per_day},
         "actions_runs": {"day": count(&entries, day, Kind::ActionsRun), "day_budget": b.actions_runs_per_day},
     }))
@@ -859,6 +872,7 @@ fn create(
     execute: bool,
 ) -> Result<()> {
     let (org, repo) = gate::split(name)?;
+    not_held(config, name)?;
     if !config.repos.contains_key(name) {
         return Err(failure(format!(
             "{name} is not listed in the gate configuration"
@@ -1197,6 +1211,7 @@ fn initial_scan(
 /// Refuses while the kill switch is set or GitHub's wait is running.
 fn actions(config: &Config, token_env: &str, api: &str, name: &str, execute: bool) -> Result<()> {
     let (org, repo) = gate::split(name)?;
+    not_held(config, name)?;
     if !config.repos.contains_key(name) {
         return Err(failure(format!(
             "{name} is not listed in the gate configuration"
@@ -1252,6 +1267,7 @@ fn dispatch(
     execute: bool,
 ) -> Result<()> {
     let (org, repo) = gate::split(name)?;
+    not_held(config, name)?;
     let Some(entry) = config.repos.get(name) else {
         return Err(failure(format!(
             "{name} is not listed in the gate configuration"
@@ -1673,6 +1689,10 @@ fn flush(
             report.push(json!({"repo": name, "verdict": Deny::UnknownRepo.text()}));
             continue;
         };
+        if entry.held {
+            report.push(json!({"repo": name, "verdict": HELD}));
+            continue;
+        }
         // a hold this version does not know: a person reads it, nothing is pushed meanwhile
         if let Some(held) = diverged.get(&name).filter(|d| d.hold == Hold::Unknown) {
             report.push(json!({"repo": name, "verdict": format!("{}; not pushed, see status", held.hold.text()),

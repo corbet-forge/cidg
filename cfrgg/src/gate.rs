@@ -169,6 +169,10 @@ pub struct RepoConfig {
     /// The primary's topics. Absent: the gate leaves the copy's topics as they are.
     #[serde(default)]
     pub topics: Option<Vec<String>>,
+    /// The primary holds this repository: the gate writes nothing to its copy (no creation, push, publication, settings or
+    /// rename) and says so.
+    #[serde(default)]
+    pub held: bool,
     /// Ref patterns (glob, `*` matches any run of characters) the gate never writes and never prunes on this destination.
     #[serde(default)]
     pub keep: Vec<String>,
@@ -275,6 +279,13 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
 }
 
 impl Config {
+    /// Whether the entry of `name` (in any case) says the primary holds it.
+    pub fn held(&self, name: &str) -> bool {
+        self.repos
+            .iter()
+            .any(|(listed, entry)| entry.held && listed.eq_ignore_ascii_case(name))
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let config: Self = serde_json::from_str(&fs::read_to_string(path)?)?;
         for name in config.repos.keys() {
@@ -737,6 +748,7 @@ pub fn enqueue(queue: &mut Vec<Queued>, repo: &str, now: u64) {
 /// The ledger: one JSON object per line, append-only.
 pub struct Ledger {
     path: PathBuf,
+    settings: PathBuf,
 }
 
 /// The exclusive lock of the gate's state directory. EVERY command that decides on the ledger, the queue or both (flush, create,
@@ -792,36 +804,84 @@ impl Ledger {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             path: state_dir.join("ledger.jsonl"),
+            settings: state_dir.join("settings.jsonl"),
         }
     }
-    /// Entries newer than two days (older ones never matter to a budget).
+    /// Entries newer than two days (older ones never matter to a budget), of both files.
     pub fn load(&self, now: u64) -> Result<Vec<Entry>> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
         let mut entries = Vec::new();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let entry: Entry = serde_json::from_str(line)?;
-            if entry.ts + 2 * DAY > now {
-                entries.push(entry);
+        for line in lines(&self.path)? {
+            entries.push(serde_json::from_str::<Entry>(&line)?);
+        }
+        // the settings file also holds the refusals, which are no mutation and have no `kind`
+        for line in lines(&self.settings)? {
+            let value: serde_json::Value = serde_json::from_str(&line)?;
+            if value.get("kind").is_some() {
+                entries.push(serde_json::from_value(value)?);
             }
         }
+        entries.retain(|entry| entry.ts + 2 * DAY > now);
+        entries.sort_by_key(|entry| entry.ts);
         Ok(entries)
     }
+    /// Settings writes go to a file of their own: a gate of a version before them reads `ledger.jsonl` alone and can take over.
     pub fn append(&self, entry: &Entry) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        writeln!(file, "{}", serde_json::to_string(entry)?)?;
-        file.sync_all()?;
-        Ok(())
+        let path = match entry.kind {
+            Kind::Settings => &self.settings,
+            _ => &self.path,
+        };
+        append_line(path, &serde_json::to_string(entry)?)
     }
+    /// Remembers words GitHub refused.
+    pub fn refuse(&self, refused: &Refused) -> Result<()> {
+        append_line(&self.settings, &serde_json::to_string(refused)?)
+    }
+    /// Every refusal there was; they do not age.
+    pub fn refused(&self) -> Result<Vec<Refused>> {
+        let mut all = Vec::new();
+        for line in lines(&self.settings)? {
+            let value: serde_json::Value = serde_json::from_str(&line)?;
+            if value.get("kind").is_none() {
+                all.push(serde_json::from_value(value)?);
+            }
+        }
+        Ok(all)
+    }
+}
+
+/// A settings write GitHub refused for what it says: not tried again before the configured words change.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Refused {
+    pub ts: u64,
+    pub org: String,
+    pub repo: String,
+    /// The path after `/repos/{org}/{repo}`: empty for description and homepage, `/topics`.
+    pub refused: String,
+    /// SHA-256 of the configured words of that call.
+    pub words: String,
+    pub status: u16,
+}
+
+fn lines(path: &Path) -> Result<Vec<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(String::from)
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn append_line(path: &Path, line: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{line}")?;
+    file.sync_all()?;
+    Ok(())
 }
 
 pub fn load_queue(state_dir: &Path) -> Result<Vec<Queued>> {
@@ -1469,6 +1529,7 @@ mod tests {
                         description: String::new(),
                         homepage: None,
                         topics: None,
+                        held: false,
                         keep: Vec::new(),
                     },
                 ),
@@ -1482,6 +1543,7 @@ mod tests {
                         description: String::new(),
                         homepage: None,
                         topics: None,
+                        held: false,
                         keep: Vec::new(),
                     },
                 ),
@@ -1495,6 +1557,7 @@ mod tests {
                         description: String::new(),
                         homepage: None,
                         topics: None,
+                        held: false,
                         keep: Vec::new(),
                     },
                 ),

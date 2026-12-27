@@ -74,3 +74,13 @@ list in `copies.json` of the state directory. From it:
 Nothing is created under a name that a rename is still to give. A creation that fails is recorded in `failed.json`, the
 fill goes on, and the repository is tried again after everything else. One flush renames as many repositories as the
 creation gap (`create_min_gap_secs`) allows, which with a gap is one.
+
+A fill also writes the description of a copy, and its homepage and topics if the configuration names them, where they
+differ from what GitHub lists: one write per repository and run, counted with the creations. These writes are recorded in
+`settings.jsonl`, not in `ledger.jsonl`, so that a gate of an earlier version can take the state directory over (it does
+not count them). Words GitHub refuses (HTTP 400 or 422) are not sent again until the configured words change; the preview
+and `gate status` (`settings_refused`) name them.
+
+An entry with `"held": true` is one the primary holds: the gate creates, pushes, publishes, renames, deletes and sets
+nothing there and enables or dispatches no Actions. The preview, the flush and `gate status` (`held`) name it, and what is
+queued stays queued.
