@@ -1699,8 +1699,8 @@ fn a_fill_writes_the_words_that_differ_one_write_per_run() {
             json!({"description": "new", "homepage": "https://h.test"})
         )]
     );
-    let ledger = fs::read_to_string(root.join("state/ledger.jsonl")).unwrap();
-    assert!(ledger.contains("\"kind\":\"settings\""), "{ledger}");
+    let written = fs::read_to_string(root.join("state/settings.jsonl")).unwrap();
+    assert!(written.contains("\"kind\":\"settings\""), "{written}");
 }
 
 #[test]
@@ -1783,4 +1783,58 @@ fn a_dry_fill_says_what_it_would_write_and_that_a_description_is_cleared() {
         assert!(out.stdout.contains(line), "{line}\n{}", out.stdout);
     }
     assert!(writes(&github).is_empty(), "{:?}", github.log());
+}
+
+#[test]
+fn a_held_entry_is_written_nowhere_and_the_preview_names_it() {
+    // not in diverged.json: the configuration alone holds it
+    let (_d, root, forge) =
+        words_setup("o/r", false, json!({"description": "new", "held": true}), 0);
+    let github = Github::script(&format!(
+        "{forge}{}",
+        listing("o", r#"[{"name":"r","private":false,"description":"old"}]"#)
+    ));
+    let report = fill(&root);
+    assert!(writes(&github).is_empty(), "{:?}", github.log());
+    assert!(!report.to_string().contains("settings written"), "{report}");
+    let preview = gate(&root, &["flush", "--create"]).stdout;
+    assert!(
+        preview.contains("would do nothing: o/r: held in the configuration"),
+        "{preview}"
+    );
+    assert!(!preview.contains("would set settings"), "{preview}");
+}
+
+#[test]
+fn words_github_refuses_are_not_sent_again_until_they_change() {
+    let (_d, root, forge) = words_setup("o/r", false, json!({"description": "bad"}), 0);
+    let listed = r#"[{"name":"r","private":false,"description":"old"}]"#;
+    let script = format!("{forge}{}PATCH /repos/o/r 422 {{}}\n", listing("o", listed));
+    let github = Github::script(&script);
+    fill(&root);
+    let report = fill(&root);
+    assert_eq!(writes(&github).len(), 1, "{:?}", github.log());
+    assert!(
+        verdict_of(&report, "o/r").starts_with("settings not tried again"),
+        "{report}"
+    );
+    // a gate of a version before settings reads this file alone
+    assert!(fs::read_to_string(root.join("state/ledger.jsonl"))
+        .unwrap_or_default()
+        .is_empty());
+    let status = gate(&root, &["status"]).stdout;
+    assert!(status.contains("\"status\":422"), "{status}");
+    assert!(
+        status.contains("\"settings_written\":{\"day\":1"),
+        "{status}"
+    );
+    drop(github);
+    let file = root.join("cfg.json");
+    let changed = fs::read_to_string(&file)
+        .unwrap()
+        .replace("\"bad\"", "\"good\"");
+    fs::write(&file, changed).unwrap();
+    let github = Github::script(&script);
+    fill(&root);
+    assert_eq!(writes(&github).len(), 1, "{:?}", github.log());
 }

@@ -4,9 +4,10 @@
 
 use crate::cli::gate::{self as flush, github};
 use crate::cli::gate_copies::{About, Copies};
-use crate::gate::{self, Config, Entry, Kind, Ledger, RepoConfig};
+use crate::gate::{self, Config, Entry, Kind, Ledger, Refused, RepoConfig};
 use cfrgl::Result;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// GitHub's limit for a description.
@@ -18,6 +19,60 @@ pub(crate) struct Write {
     path: &'static str,
     body: Value,
     pub(crate) says: String,
+}
+
+/// The configured words of one call, so that a refusal is forgotten only when they change.
+fn words(entry: &RepoConfig, path: &str) -> String {
+    let said = if path.is_empty() {
+        json!([
+            entry.description.trim(),
+            entry.homepage.as_deref().map(str::trim)
+        ])
+    } else {
+        json!(entry.topics.as_deref().map(topic_set))
+    };
+    Sha256::digest(said.to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl Write {
+    /// The status GitHub refused these words with before, if it did.
+    pub(crate) fn refused_before(
+        &self,
+        refused: &[Refused],
+        org: &str,
+        repo: &str,
+        entry: &RepoConfig,
+    ) -> Option<u16> {
+        let words = words(entry, self.path);
+        refused
+            .iter()
+            .find(|r| r.org == org && r.repo == repo && r.refused == self.path && r.words == words)
+            .map(|r| r.status)
+    }
+}
+
+/// The refusals that still hold, for `gate status`.
+pub(crate) fn refusals(config: &Config) -> Result<Vec<Value>> {
+    let mut still = Vec::new();
+    for r in Ledger::new(&config.state_dir).refused()? {
+        let name = format!("{}/{}", r.org, r.repo);
+        let holds = config
+            .repos
+            .get(&name)
+            .is_some_and(|entry| words(entry, &r.refused) == r.words);
+        if holds {
+            let call = if r.refused.is_empty() {
+                "description and homepage"
+            } else {
+                "topics"
+            };
+            still.push(json!({"repo": name, "call": call, "status": r.status, "at": r.ts}));
+        }
+    }
+    Ok(still)
 }
 
 /// What a copy needs: the writes, and why one of its words cannot be written.
@@ -99,7 +154,7 @@ pub(crate) fn candidates<'a>(
 ) -> impl Iterator<Item = (&'a String, &'a RepoConfig, &'a About)> {
     config.repos.iter().filter_map(move |(name, entry)| {
         let lower = name.to_lowercase();
-        if held.contains(name) || due.contains(&lower) {
+        if entry.held || held.contains(name) || due.contains(&lower) {
             return None;
         }
         copies.about.get(&lower).map(|about| (name, entry, about))
@@ -130,8 +185,17 @@ pub(crate) fn apply(
     let mut report = Vec::new();
     let mut pending = Vec::new();
     let mut skipped = BTreeMap::new();
+    let refused = ledger.refused()?;
     for (name, entry, about) in candidates(config, copies, held, due) {
-        let wanted = compare(entry, about);
+        let mut wanted = compare(entry, about);
+        let (org, repo) = gate::split(name)?;
+        wanted.writes.retain(|write| {
+            let known = write.refused_before(&refused, org, repo, entry);
+            if let Some(status) = known {
+                report.push(json!({"repo": name, "verdict": format!("settings not tried again: GitHub refused them (HTTP {status})")}));
+            }
+            known.is_none()
+        });
         if !wanted.skipped.is_empty() {
             skipped.insert(name, wanted.skipped);
         }
@@ -200,6 +264,19 @@ pub(crate) fn apply(
         ) {
             Ok(a) if a.status == 200 => report
                 .push(json!({"repo": name, "verdict": "settings written", "what": write.says})),
+            // GitHub refuses the words themselves: the same words would be refused again, on the budget of another write.
+            Ok(a) if a.status == 400 || a.status == 422 => {
+                ledger.refuse(&Refused {
+                    ts: now,
+                    org: org.into(),
+                    repo: repo.into(),
+                    refused: write.path.into(),
+                    words: words(entry, write.path),
+                    status: a.status,
+                })?;
+                report.push(json!({"repo": name,
+                    "verdict": format!("settings refused by GitHub (HTTP {}): not tried again until the words change", a.status)}));
+            }
             Ok(a) => report.push(json!({"repo": name,
                 "verdict": format!("settings not written: GitHub API HTTP {}", a.status)})),
             Err(e) => {

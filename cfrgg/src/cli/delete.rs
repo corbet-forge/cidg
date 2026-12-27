@@ -114,6 +114,7 @@ pub fn delete_repo(
     execute: bool,
 ) -> Result<()> {
     let (org, repo_name) = gate::split(name)?;
+    crate::cli::gate::not_held(config, name)?;
     let list = load(allowlist)?;
     let Some(listed_head) = list.repos.get(name) else {
         return Err(failure(format!("{name} is not on the delete allowlist")));

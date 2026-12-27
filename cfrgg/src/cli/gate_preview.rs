@@ -70,8 +70,17 @@ pub(crate) fn preview(config: &Config, token_env: &str, api: &str, origin: &str)
     let held = gate::load_diverged(&config.state_dir)?
         .into_keys()
         .collect::<BTreeSet<_>>();
+    let refused = gate::Ledger::new(&config.state_dir).refused()?;
     for (name, entry, about) in gate_settings::candidates(config, &copies, &held, &due) {
-        let wanted = gate_settings::compare(entry, about);
+        let mut wanted = gate_settings::compare(entry, about);
+        let (org, repo) = gate::split(name)?;
+        wanted.writes.retain(|write| {
+            let known = write.refused_before(&refused, org, repo, entry);
+            if let Some(status) = known {
+                say!("settings not tried again: {name}: GitHub refused them (HTTP {status}) until the configured words change: {}", write.says);
+            }
+            known.is_none()
+        });
         for why in wanted.skipped {
             say!("settings left alone: {name}: {why}");
         }
@@ -91,6 +100,10 @@ pub(crate) fn preview(config: &Config, token_env: &str, api: &str, origin: &str)
     {
         renaming.insert(row.from.to_lowercase());
         let (_, to) = gate::split(&row.to)?;
+        if config.held(&row.from) || config.held(&row.to) {
+            totals.nothing(&row.from, flush::HELD);
+            continue;
+        }
         let Some(token) = &token else {
             if copies.repos.contains_key(&row.from.to_lowercase()) {
                 totals.renamed += 1;
@@ -120,6 +133,10 @@ pub(crate) fn preview(config: &Config, token_env: &str, api: &str, origin: &str)
     for (name, entry) in &config.repos {
         let lower = name.to_lowercase();
         if renaming.contains(&lower) {
+            continue;
+        }
+        if entry.held {
+            totals.nothing(name, flush::HELD);
             continue;
         }
         let (org, _) = gate::split(name)?;
