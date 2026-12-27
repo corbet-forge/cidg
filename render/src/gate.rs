@@ -3,7 +3,7 @@
 //! The gate's repository set is DERIVED, never listed by hand: every forge primary that is not somebody else's project
 //! (the placement's `contributed`), not matched by the derive policy's `exclude` patterns, not on the skip lists, not held
 //! and not empty. Per repository the gate gets the primary's description and visibility (and its website and topics, where
-//! it has them), the lane `bulk` and its source
+//! it has them, unless the catalog's `skip_words` names its owner or the repository), the lane `bulk` and its source
 //! path. The gate key is the outside copy's name; the source is the forge primary's CURRENT name, so a repository renamed
 //! on the forge keeps its existing key (the old source is resolved through the forge's redirect).
 //!
@@ -295,6 +295,8 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     let skip_repositories = lower_set(get(catalog, "skip_repositories"));
+    // owners and repositories whose copies keep their own website and topics
+    let skip_words = lower_set(get(catalog, "skip_words"));
     let held_catalog = lower_set(get(catalog, "held"));
     let held = held_repositories(placement)?;
     let template_repos = get(inputs.template, "repos").and_then(Value::as_object);
@@ -447,11 +449,18 @@ pub fn render(inputs: &Inputs, forge: &Forge) -> Result<Rendered> {
         };
         entry.insert("description".into(), description);
         // the primary's website and topics, where it has them: without the key the gate leaves the copy's own alone
-        if let Some(website) = get(repo, "website").filter(|v| truthy(v)) {
-            entry.insert("homepage".into(), website.clone());
-        }
-        if let Some(topics) = get(repo, "topics").filter(|v| truthy(v)) {
-            entry.insert("topics".into(), topics.clone());
+        let path = get(repo, "full_name")
+            .and_then(Value::as_str)
+            .ok_or("a repository of the search has no `full_name`")?
+            .to_lowercase();
+        let owner = path.split('/').next().unwrap_or_default();
+        if !skip_words.contains(owner) && !skip_words.contains(&path) {
+            if let Some(website) = get(repo, "website").filter(|v| truthy(v)) {
+                entry.insert("homepage".into(), website.clone());
+            }
+            if let Some(topics) = get(repo, "topics").filter(|v| truthy(v)) {
+                entry.insert("topics".into(), topics.clone());
+            }
         }
         entry.insert("lane".into(), "bulk".into());
         entry.insert(

@@ -318,6 +318,30 @@ fn the_website_and_topics_of_the_primary_go_into_the_entry_only_where_it_has_the
 }
 
 #[test]
+fn skip_words_keeps_website_and_topics_out_by_owner_and_by_repository() {
+    let mut f = Fixture::new();
+    f.declaration = decl(&["o", "p"]);
+    f.catalog["skip_words"] = json!({"O": "left alone", "p/Quiet": "left alone"});
+    let with = |name: &str| {
+        let mut r = repo(name, true, "d");
+        r["website"] = json!("https://example.test");
+        r["topics"] = json!(["rust"]);
+        r
+    };
+    let forge = FakeForge::new().search(&[with("o/a"), with("p/quiet"), with("p/b")]);
+    let c = config(&f.render(&forge).unwrap());
+    for name in ["o/a", "p/quiet"] {
+        let e = c["repos"][name].as_object().unwrap();
+        assert!(
+            !e.contains_key("homepage") && !e.contains_key("topics"),
+            "{e:?}"
+        );
+        assert_eq!(e["description"], "d");
+    }
+    assert_eq!(c["repos"]["p/b"]["topics"], json!(["rust"]));
+}
+
+#[test]
 fn test_two_entries_writing_the_same_github_name_are_refused() {
     let mut f = Fixture::new();
     f.declaration = decl(&["o"]);
