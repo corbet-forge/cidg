@@ -1639,6 +1639,30 @@ fn a_dry_fill_previews_every_creation_and_publication_and_writes_nothing() {
     );
 }
 
+#[test]
+fn a_held_repository_takes_no_creation_slot() {
+    let (_dir, root) = copies_setup(
+        &[("o/a", true), ("o/b", true)],
+        &[],
+        json!({"budgets": {"new_repos_per_day": 1, "create_min_gap_secs": 0, "repo_min_gap_secs": 0}}),
+    );
+    let file = root.join("cfg.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    config["repos"]["o/a"]["held"] = json!(true);
+    fs::write(&file, config.to_string()).unwrap();
+    let forge =
+        "GET https://forge.test/api/v1/repos/o/b 200 {\"full_name\":\"o/b\",\"private\":true,\"internal\":false}\n";
+    let _github = Github::script(&format!("{forge}{}", listing("o", "[]")));
+    fill(&root);
+    let queue = fs::read_to_string(root.join("state/queue.json")).unwrap_or_default();
+    let ledger = fs::read_to_string(root.join("state/ledger.jsonl")).unwrap_or_default();
+    assert!(
+        queue.contains("o/b") || ledger.contains("\"repo\":\"b\""),
+        "queue {queue} ledger {ledger}"
+    );
+    assert!(!queue.contains("o/a"), "{queue}");
+}
+
 // ---- the words of a copy: description, homepage and topics follow the primary ----
 
 /// `o/<name>` listed with these words, and configured with those of `config`.
