@@ -298,6 +298,26 @@ fn a_repository_renamed_at_the_forge_first_takes_the_new_name_with_its_row() {
 }
 
 #[test]
+fn the_website_and_topics_of_the_primary_go_into_the_entry_only_where_it_has_them() {
+    let mut f = Fixture::new();
+    f.declaration = decl(&["o"]);
+    let mut with = repo("o/a", true, "a");
+    with["website"] = json!("https://a.example.test");
+    with["topics"] = json!(["rust", "nix"]);
+    let mut without = repo("o/b", true, "b");
+    without["website"] = json!("");
+    let forge = FakeForge::new().search(&[with, without]);
+    let c = config(&f.render(&forge).unwrap());
+    assert_eq!(c["repos"]["o/a"]["homepage"], "https://a.example.test");
+    assert_eq!(c["repos"]["o/a"]["topics"], json!(["rust", "nix"]));
+    let b = c["repos"]["o/b"].as_object().unwrap();
+    assert!(
+        !b.contains_key("homepage") && !b.contains_key("topics"),
+        "{b:?}"
+    );
+}
+
+#[test]
 fn test_two_entries_writing_the_same_github_name_are_refused() {
     let mut f = Fixture::new();
     f.declaration = decl(&["o"]);
