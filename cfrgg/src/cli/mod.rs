@@ -6,4 +6,5 @@ pub mod gate_copies;
 pub mod gate_preview;
 #[cfg(test)]
 pub mod gate_scripted;
+pub mod gate_settings;
 pub mod github_rename;

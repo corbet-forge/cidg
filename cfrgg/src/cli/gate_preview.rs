@@ -4,7 +4,7 @@
 //! over days.
 
 use crate::cli::gate::{self as flush, Publication};
-use crate::cli::{gate_copies, github_rename};
+use crate::cli::{gate_copies, gate_settings, github_rename};
 use crate::gate::{self, Config};
 use cfrgl::Result;
 use std::collections::BTreeSet;
@@ -15,6 +15,7 @@ struct Totals {
     private: usize,
     renamed: usize,
     published: usize,
+    settings: usize,
     nothing: usize,
     kept: usize,
 }
@@ -63,6 +64,22 @@ pub(crate) fn preview(config: &Config, token_env: &str, api: &str, origin: &str)
             let prefix = format!("{org}/");
             let held = copies.repos.keys().filter(|r| r.starts_with(&prefix));
             requests += held.count() / 100 + 1;
+        }
+    }
+    // What a fill would write into the copies that are there. A held name is never written.
+    let held = gate::load_diverged(&config.state_dir)?
+        .into_keys()
+        .collect::<BTreeSet<_>>();
+    for (name, entry, about) in gate_settings::candidates(config, &copies, &held, &due) {
+        let wanted = gate_settings::compare(entry, about);
+        for why in wanted.skipped {
+            say!("settings left alone: {name}: {why}");
+        }
+        if !wanted.writes.is_empty() {
+            totals.settings += 1;
+        }
+        for write in wanted.writes {
+            say!("would set settings {name}: {}", write.says);
         }
     }
     // The names a rename concerns get the rename's line and no other.
@@ -178,12 +195,13 @@ pub(crate) fn preview(config: &Config, token_env: &str, api: &str, origin: &str)
         ),
     };
     say!(
-        "total: {} listed; would create {} public and {} private, rename {}, make public {}; nothing for {}; {} in place; {} creations a day; {lists}; the exchange check was not run (it reads each public repository before it is created or published); nothing was written",
+        "total: {} listed; would create {} public and {} private, rename {}, make public {}, set settings of {}; nothing for {}; {} in place; {} creations a day; {lists}; the exchange check was not run (it reads each public repository before it is created or published); nothing was written",
         config.repos.len(),
         totals.public,
         totals.private,
         totals.renamed,
         totals.published,
+        totals.settings,
         totals.nothing,
         totals.kept,
         config.budgets.new_repos_per_day,

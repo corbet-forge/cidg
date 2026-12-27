@@ -121,6 +121,8 @@ pub enum Kind {
     /// A repository renamed on GitHub (`cfrg gate rename`). It is paced by the creation budgets and the creation gap, and every
     /// rename counts there like a creation, so renaming a family of repositories never outruns the ramp of creating them.
     Rename,
+    /// A description, homepage or topics written to a copy. Paced and counted like a rename.
+    Settings,
 }
 
 /// One mutation (or reservation of one) that the gate has performed.
@@ -158,9 +160,15 @@ pub struct RepoConfig {
     /// Create the destination private. Copied from the primary; visibility is never changed afterwards.
     #[serde(default)]
     pub private: bool,
-    /// Description for a destination the gate creates. Copied from the primary.
+    /// The copy's description. Copied from the primary: written at creation and whenever it differs.
     #[serde(default)]
     pub description: String,
+    /// The primary's website. Absent: the gate leaves the copy's homepage as it is.
+    #[serde(default)]
+    pub homepage: Option<String>,
+    /// The primary's topics. Absent: the gate leaves the copy's topics as they are.
+    #[serde(default)]
+    pub topics: Option<Vec<String>>,
     /// Ref patterns (glob, `*` matches any run of characters) the gate never writes and never prunes on this destination.
     #[serde(default)]
     pub keep: Vec<String>,
@@ -549,7 +557,10 @@ fn same_budget(entry: Kind, asked: Kind) -> bool {
     entry == asked
         || matches!(
             (entry, asked),
-            (Kind::Create | Kind::Rename, Kind::Create | Kind::Rename)
+            (
+                Kind::Create | Kind::Rename | Kind::Settings,
+                Kind::Create | Kind::Rename | Kind::Settings
+            )
         )
 }
 
@@ -582,7 +593,7 @@ pub fn decide(
     let paced = budgets.paced(world.pace.halvings);
     let budgets = &paced;
     match kind {
-        Kind::Create | Kind::Rename => {
+        Kind::Create | Kind::Rename | Kind::Settings => {
             let org_cap = budgets
                 .new_repos_per_day_by_org
                 .get(org)
@@ -1456,6 +1467,8 @@ mod tests {
                         lfs: Lfs::Pointers,
                         private: false,
                         description: String::new(),
+                        homepage: None,
+                        topics: None,
                         keep: Vec::new(),
                     },
                 ),
@@ -1467,6 +1480,8 @@ mod tests {
                         lfs: Lfs::Pointers,
                         private: false,
                         description: String::new(),
+                        homepage: None,
+                        topics: None,
                         keep: Vec::new(),
                     },
                 ),
@@ -1478,6 +1493,8 @@ mod tests {
                         lfs: Lfs::Pointers,
                         private: false,
                         description: String::new(),
+                        homepage: None,
+                        topics: None,
                         keep: Vec::new(),
                     },
                 ),
